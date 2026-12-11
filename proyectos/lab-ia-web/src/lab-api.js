@@ -20,7 +20,8 @@ export function createLabApi(csrfToken, onSessionExpired) {
         '/api/lab/api/opencode/workspace-summary'].includes(path));
     const isProposal = method === 'POST' && ['/api/lab/api/opencode/change-proposal',
       '/api/lab/api/opencode/apply-change-proposal'].includes(path);
-    if (!isChat && !isActions && !isWorkspace && !isProposal) {
+    const isTask = /^\/api\/lab\/api\/tasks(?:\/[a-f0-9-]{36}(?:\/control)?)?$/.test(path);
+    if (!isTask && !isChat && !isActions && !isWorkspace && !isProposal) {
       throw new Error('Solicitud privada no válida.');
     }
     let response;

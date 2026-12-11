@@ -1,6 +1,6 @@
 import './Sidebar.css';
 
-const options = ['Chat', 'Agentes', 'Proyectos', 'Acciones', 'Historial', 'Configuración'];
+const options = ['Chat', 'Agentes', 'Proyectos', 'Acciones', 'Tareas', 'Historial', 'Configuración'];
 
 function Sidebar({ activeSection, onSelectSection }) {
   return (

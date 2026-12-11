@@ -144,7 +144,7 @@ test('handler real: workspace confirmado reinicia contexto; fallo conserva texto
 test('integración estática: navegación entre secciones no desmonta Viewer; logout no pasa por guardia', () => {
   const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8');
   assert(app.includes('<Viewer activeSection={activeSection}'));
-  assert(app.includes('hidden={activeSection === \'Acciones\'}'));
+  assert(app.includes('hidden={activeSection === \'Acciones\' || activeSection === \'Tareas\'}'));
   assert(app.includes('onLogout={closeSession}'));
   assert(!app.includes('requestNavigation'));
   assert(app.includes("if (auth.status === 'unauthenticated')"));

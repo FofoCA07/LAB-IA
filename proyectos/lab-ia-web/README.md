@@ -59,3 +59,60 @@ constituye una migración ni un rollback ejecutados sobre producción. Antes de
 cualquier actualización se requiere un respaldo consistente y verificable de
 SQLite y del código anterior, con autorización separada. Retirar el código no
 borra la tabla adicional ni recupera mensajes posteriores desde un respaldo viejo.
+
+
+## Tareas supervisadas (LAB-AUTO-01, candidato no desplegado)
+
+La sección Tareas utiliza planes explícitos de 1 a 8 pasos. No planifica con IA.
+El servidor captura el proyecto activo mediante el verificador de LAB-WEB-03;
+un identificador aportado por el cliente no puede elegir otro proyecto.
+
+Acciones cerradas implementadas:
+
+- `verify_context`: verificar nuevamente el contexto autorizado del proyecto.
+- `measure_text`: contar unidades UTF-16 y líneas de un texto suministrado,
+  comprobando un mínimo explícito. El resultado no reproduce el texto.
+- `review_plan`: contar pasos del plan y pasos anteriores realmente completados.
+
+Son operaciones reales y puras sobre datos en memoria; no leen ni escriben
+archivos del proyecto, no ejecutan shell, Git, OpenCode, Ollama ni inferencia.
+Las pruebas sustituyen exclusivamente el proveedor de contexto y las sesiones;
+no demuestran ejecución remota ni tareas de programación autónomas.
+
+Cada paso requiere una aprobación nueva desde Tareas o desde Acciones, mediante
+el endpoint privado existente `/api/actions/decision`. La aprobación expira a los
+5 minutos y vincula tarea, paso, acción, proyecto y versión. No se reaprovecha al
+pausar, cancelar, denegar, expirar o reintentar. Se conserva la misma autoridad de
+operador emparejado de Acciones: no existe aislamiento entre usuarios ni ACL por
+tarea. No se amplían permisos. No introducir datos privados en planes de prueba.
+
+Las rutas aditivas privadas son GET/POST `/api/tasks`, GET `/api/tasks/:id` y
+POST `/api/tasks/:id/control`. Sus controles son `request_step`, `pause`, `resume`,
+`cancel` y `retry`, con versión obligatoria. Se conservan sesión, origen, Host,
+CSRF, límites de body y revalidación tras operaciones asíncronas. No hay API para
+imponer estados, ejecutar comandos o seleccionar rutas arbitrarias.
+
+Ciclo: lista → esperando aprobación → ejecutando → lista/finalizada. Denegar o
+expirar pausa; fallar registra un error sanitizado. Reanudar no ejecuta nada;
+reintentar un paso puro fallido exige otra aprobación (máximo 3 intentos).
+Pausar/cancelar durante una comprobación pendiente impide publicar un resultado
+obsoleto y espera su resolución; no promete interrumpir procesos externos.
+No hay pasos externos ni operaciones diferidas en esta versión.
+
+El registro es **volátil**: tareas, entradas, resultados, aprobaciones e historial
+solo existen en memoria del backend. Reiniciarlo pierde todo y nunca reanuda
+trabajos. No se crea esquema SQLite ni migración. Límites: 32 tareas por instancia,
+512 recibos y unas 120 transiciones por tarea; al agotarlos se rechaza nueva
+actividad. No hay borrado automático ni recuperación persistente. No se deben
+incorporar efectos externos mientras se dependa de esta recuperación volátil.
+Logout desmonta la vista y elimina sus campos de memoria del navegador; no elimina
+las tareas compartidas del backend ni constituye una orden de cancelación global.
+Una sesión revocada no puede autorizar ni completar un paso pendiente.
+
+La observación es manual, sin polling ni trabajos en background. La interfaz
+muestra pasos comprobados y resultados, sin porcentajes estimados. Frontend y
+backend se deben revisar conjuntamente; esto no autoriza iniciar servicios ni
+desplegar. La primera capacidad pendiente para programación real es un adaptador
+acotado de lectura, ligado al workspace y a las aprobaciones existentes, con
+pruebas de identidad y límites de acceso. Escritura, shell y ejecución remota
+continúan deshabilitadas. Meta A permanece pospuesta y en NO-GO productivo.

@@ -34,7 +34,7 @@ export function createActionHandlers({ store, securityStore, json, onDecision = 
       if (request.url.includes('?')) throw new AuthRequestError(400);
       const body = await readBoundedJson(request, { maxBytes: actionDecisionBodyLimit });
       guard(request); // Expiry/logout during body streaming must not claim an action.
-      const result = await store.decide(body);
+      const result = await store.decide(body, { authorize: () => guard(request) });
       if (result.status === 200 || result.status === 422) {
         // Notification carries only a server-validated ID, never the private read result.
         onDecision(body.actionId);

@@ -5,6 +5,7 @@ import Header from './Header';
 import Sidebar from './Sidebar';
 import Viewer from './Viewer';
 import Actions from './Actions';
+import Tasks from './Tasks';
 import './App.css';
 
 function App() {
@@ -72,10 +73,11 @@ function App() {
 
       <div className="main-content">
         <Sidebar activeSection={activeSection} onSelectSection={setActiveSection} />
-        <div className="app-viewer" hidden={activeSection === 'Acciones'}>
+        <div className="app-viewer" hidden={activeSection === 'Acciones' || activeSection === 'Tareas'}>
           <Viewer activeSection={activeSection} onSelectSection={setActiveSection}
             csrfToken={auth.csrfToken} onSessionExpired={invalidateSession} />
         </div>
+        {activeSection === 'Tareas' && <Tasks csrfToken={auth.csrfToken} onSessionExpired={invalidateSession} />}
         {activeSection === 'Acciones' && <Actions csrfToken={auth.csrfToken} onSessionExpired={invalidateSession} />}
       </div>
     </div>

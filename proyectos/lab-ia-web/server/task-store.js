@@ -1,0 +1,175 @@
+import { randomUUID } from 'node:crypto';
+
+const labels = { verify_context: 'Verificar contexto del proyecto', measure_text: 'Medir texto suministrado', review_plan: 'Resumir avance del plan' };
+const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max
+  && !Array.from(value).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
+const terminal = state => ['completed', 'failed', 'cancelled'].includes(state);
+const reject = (status = 409) => Object.assign(new Error('Operación de tarea no disponible.'), { status });
+export const taskActionLabels = Object.freeze(labels);
+
+export function validateTaskPlan(input) {
+  if (!exact(input, ['objective', 'steps']) || !text(input.objective, 500)
+    || !Array.isArray(input.steps) || input.steps.length < 1 || input.steps.length > 8) throw reject(400);
+  const steps = input.steps.map(step => {
+    if (!exact(step, ['action', 'params']) || !Object.hasOwn(labels, step.action)) throw reject(400);
+    if (step.action === 'measure_text') {
+      if (!exact(step.params, ['text', 'minLength']) || typeof step.params.text !== 'string' || step.params.text.length > 2000
+        || step.params.text.includes('\0') || !Number.isSafeInteger(step.params.minLength)
+        || step.params.minLength < 0 || step.params.minLength > 2000) throw reject(400);
+    } else if (!exact(step.params, [])) throw reject(400);
+    return { action: step.action, params: structuredClone(step.params) };
+  });
+  return { objective: input.objective.trim(), steps };
+}
+
+// Volatile, bounded records. No scheduler, process execution, filesystem or model.
+export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 32, approvalTtl = 300_000 }) {
+  if (typeof getActiveProject !== 'function' || !Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 64
+    || !Number.isSafeInteger(approvalTtl) || approvalTtl < 1 || approvalTtl > 600_000) throw new Error('Configuración de tareas inválida.');
+  const tasks = new Map(), approvals = new Map();
+  const timestamp = () => new Date(now()).toISOString();
+  function transition(task, state, event) {
+    task.state = state; task.version++; task.updatedAt = timestamp();
+    task.history.push({ version: task.version, state, event, at: task.updatedAt });
+  }
+  function invalidate(task) {
+    for (const approval of approvals.values()) if (approval.taskId === task.id && approval.state === 'pending') approval.state = 'expired';
+    task.approvalId = null;
+  }
+  function expire() {
+    for (const approval of approvals.values()) if (approval.state === 'pending' && now() >= approval.until) {
+      approval.state = 'expired';
+      const task = tasks.get(approval.taskId);
+      if (task?.approvalId === approval.actionId) { task.approvalId = null; transition(task, 'paused', 'approval_expired'); }
+    }
+  }
+  function view(task) {
+    return structuredClone({ id: task.id, objective: task.objective, project: task.project, state: task.state, version: task.version,
+      createdAt: task.createdAt, updatedAt: task.updatedAt, history: task.history, error: task.error,
+      approvalId: task.approvalId, completedSteps: task.steps.filter(step => step.state === 'completed').length,
+      steps: task.steps.map(({ id, action, params, state, result, error, attempts }) => ({ id, action, label: labels[action], state, result, error, attempts,
+        inputSummary: action === 'measure_text' ? { characters: params.text.length, minLength: params.minLength } : {} })) });
+  }
+  async function checkProject(project, authorize) {
+    authorize();
+    const current = await getActiveProject();
+    authorize();
+    if (!current || current.state !== 'known' || current.canContinue !== true || typeof current.id !== 'string' || !/^[a-f0-9]{64}$/.test(current.id)
+      || !text(current.name, 80) || /[\\/]/.test(current.name) || (project && project.id !== current.id)) throw reject();
+    return { id: current.id, name: current.name };
+  }
+  function find(id) { const task = tasks.get(id); if (!task) throw reject(404); return task; }
+  return {
+    async create(input, authorize = () => {}) {
+      const plan = validateTaskPlan(input);
+      const project = await checkProject(null, authorize);
+      if (tasks.size >= maxTasks) throw reject(503);
+      const task = { id: randomUUID(), objective: plan.objective, project, state: 'ready', version: 0,
+        createdAt: timestamp(), updatedAt: timestamp(), history: [], error: null, approvalId: null, busy: false,
+        steps: plan.steps.map(step => ({ ...step, id: randomUUID(), state: 'pending', attempts: 0, result: null, error: null })) };
+      transition(task, 'ready', 'created'); tasks.set(task.id, task); return view(task);
+    },
+    list() { expire(); return [...tasks.values()].map(view); },
+    get(id) { expire(); return view(find(id)); },
+    async control(id, body, authorize = () => {}) {
+      expire(); const task = find(id);
+      if (!exact(body, ['command', 'version']) || !Number.isSafeInteger(body.version)
+        || !['request_step', 'pause', 'resume', 'cancel', 'retry'].includes(body.command)) throw reject(400);
+      authorize(); if (body.version !== task.version) throw reject();
+      const command = body.command;
+      if (command === 'cancel' && !terminal(task.state) && task.state !== 'cancelling') {
+        invalidate(task); transition(task, task.state === 'running' || task.state === 'pausing' ? 'cancelling' : 'cancelled', 'cancel_requested'); return view(task);
+      }
+      if (task.history.length >= 120) throw reject();
+      if (command === 'pause' && ['ready', 'awaiting_approval', 'running'].includes(task.state)) {
+        invalidate(task); transition(task, task.state === 'running' ? 'pausing' : 'paused', 'pause_requested'); return view(task);
+      }
+      if (command === 'resume' && task.state === 'paused' && !task.busy) { task.error = null; transition(task, 'ready', 'resumed'); return view(task); }
+      if (command === 'retry' && task.state === 'failed' && !task.busy) {
+        const step = task.steps.find(step => step.state === 'failed');
+        if (!step || step.attempts >= 3) throw reject();
+        step.state = 'pending'; step.error = null; task.error = null;
+        transition(task, 'ready', 'retry_requested'); return view(task);
+      }
+      if (command !== 'request_step' || task.state !== 'ready' || task.busy) throw reject();
+      const version = task.version; task.busy = true;
+      try {
+        await checkProject(task.project, authorize);
+        if (task.version !== version || task.state !== 'ready') throw reject();
+        const step = task.steps.find(step => step.state === 'pending'); if (!step) throw reject();
+        // Bound receipts as well as tasks; approval IDs are never recycled.
+        if (approvals.size >= 512) throw reject(503);
+        transition(task, 'awaiting_approval', 'approval_requested');
+        const actionId = randomUUID(); task.approvalId = actionId;
+        approvals.set(actionId, { actionId, taskId: task.id, stepId: step.id, action: step.action, projectId: task.project.id,
+          version: task.version, state: 'pending', until: now() + approvalTtl, createdAt: timestamp() });
+        return view(task);
+      } catch (error) {
+        if (task.version === version && task.state === 'ready') {
+          task.error = 'No se verificó la admisión, sesión o proyecto. No se publicó una aprobación.';
+          transition(task, 'paused', 'admission_failed');
+        }
+        throw error;
+      } finally { task.busy = false; }
+    },
+    ownsApproval(id) { return approvals.has(id); },
+    listActions() {
+      expire();
+      return { actions: [...approvals.values()].map(approval => {
+        const task = find(approval.taskId), step = task.steps.find(step => step.id === approval.stepId);
+        return { actionId: approval.actionId, taskId: task.id, stepId: step.id, version: approval.version,
+          action: step.action, agentId: 'folab-supervised', agentName: 'FOLAB supervisado', type: 'task_step',
+          projectName: task.project.name, reason: `Tarea ${task.id}, paso ${task.steps.indexOf(step) + 1}: ${labels[step.action]}. Versión ${approval.version}.`,
+          resources: [labels[step.action], ...(step.action === 'measure_text' ? [`Texto suministrado: ${step.params.text.length} caracteres; mínimo ${step.params.minLength}.`] : [])],
+          state: approval.state, createdAt: approval.createdAt, expiresAt: new Date(approval.until).toISOString() };
+      }) };
+    },
+    async decide(body, { authorize = () => {} } = {}) {
+      expire();
+      if (!exact(body, ['actionId', 'decision']) || !['approve_once', 'deny'].includes(body.decision)) return { status: 400, body: { error: 'Solicitud no válida.' } };
+      const approval = approvals.get(body.actionId);
+      if (!approval || approval.state !== 'pending') return { status: 409, body: { error: 'Aprobación no disponible.' } };
+      const task = find(approval.taskId), step = task.steps.find(step => step.id === approval.stepId);
+      if (task.state !== 'awaiting_approval' || task.version !== approval.version || task.approvalId !== approval.actionId
+        || approval.projectId !== task.project.id || approval.action !== step.action || step.state !== 'pending') return { status: 409, body: { error: 'Aprobación obsoleta.' } };
+      authorize();
+      if (body.decision === 'deny') {
+        approval.state = 'denied'; task.approvalId = null; transition(task, 'paused', 'approval_denied'); return { status: 200, body: { state: 'denied' } };
+      }
+      approval.state = 'running'; task.approvalId = null; step.state = 'running'; step.attempts++;
+      task.busy = true; transition(task, 'running', 'step_started'); const version = task.version;
+      const check = async () => { await checkProject(task.project, authorize); if (task.version !== version) throw reject(); if (now() >= approval.until) throw reject(); };
+      try {
+        await check();
+        let result;
+        if (step.action === 'verify_context') result = { verified: true, projectId: task.project.id };
+        else if (step.action === 'measure_text') {
+          if (step.params.text.length < step.params.minLength) throw reject();
+          result = { characters: step.params.text.length, lines: step.params.text.split('\n').length, meetsMinimum: true };
+        } else result = { totalSteps: task.steps.length, previouslyCompleted: task.steps.filter(step => step.state === 'completed').length };
+        await check();
+        step.result = result; step.state = 'completed'; approval.state = 'completed';
+        transition(task, task.steps.every(step => step.state === 'completed') ? 'completed' : 'ready', 'step_completed');
+        return { status: 200, body: { state: 'completed', taskId: task.id, stepId: step.id } };
+      } catch (error) {
+        approval.state = 'failed'; step.result = null;
+        if (['pausing', 'cancelling'].includes(task.state)) {
+          step.state = task.state === 'pausing' ? 'pending' : 'cancelled';
+          transition(task, task.state === 'pausing' ? 'paused' : 'cancelled', 'step_stopped_safely');
+        } else {
+          step.state = 'failed'; step.error = 'STEP_NOT_VERIFIED'; task.error = 'No se pudo verificar el paso, la sesión o el contexto.';
+          transition(task, 'failed', 'step_failed');
+        }
+        return { status: error.status === 401 || error.status === 403 ? error.status : 422, body: { state: 'failed', error: 'Paso no completado. Revisa tarea, sesión y proyecto.' } };
+      } finally { task.busy = false; }
+    },
+  };
+}
+
+// Keep the existing authenticated approval boundary and the read store unchanged.
+export function combineActionStores(reads, tasks) {
+  return { listActions: () => ({ actions: [...reads.listActions().actions, ...tasks.listActions().actions] }),
+    decide: (body, options) => tasks.ownsApproval(body?.actionId) ? tasks.decide(body, options) : reads.decide(body, options) };
+}

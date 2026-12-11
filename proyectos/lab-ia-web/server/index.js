@@ -3,6 +3,8 @@ import { createTurnStore } from './turn-store.js';
 import { createSecurityStore } from './security-store.js';
 import { createAuthHandler } from './auth.js';
 import { createConversationProjects } from './conversation-projects.js';
+import { createTaskStore, combineActionStores } from './task-store.js';
+import { createTaskRoutes } from './task-routes.js';
 import { createPrivateChatRoutes } from './chat-routes.js';
 import { createPrivateWorkspaceRoutes } from './workspace-routes.js';
 import { createPrivateProposalHandlers } from './proposal-security.js';
@@ -373,7 +375,9 @@ const chat = createChatHandler({ database, json, turns, requestReadPermission,
 const addUserMessage = createPublicMessageHandler({ database, chat, json });
 
 const securityStore = createSecurityStore();
-const actions = createActionHandlers({ store: actionStore, securityStore, json, onDecision: readContinuation.notifyDecision });
+const tasks = createTaskStore({ getActiveProject: () => conversationProjects.activeContext() });
+const privateTasks = createTaskRoutes({ store: tasks, securityStore, json });
+const actions = createActionHandlers({ store: combineActionStores(actionStore, tasks), securityStore, json, onDecision: readContinuation.notifyDecision });
 const auth = createAuthHandler({ store: securityStore, json });
 const privateProposals = createPrivateProposalHandlers({ securityStore, json, changeProposal, applyChangeProposal });
 const securityCleanup = setInterval(() => securityStore.cleanup(), 30_000);
@@ -398,6 +402,7 @@ const privateWorkspaces = createPrivateWorkspaceRoutes({ securityStore, json, pr
 
 const server = createServer(async (request, response) => {
   if (await auth(request, response)) return;
+  if (await privateTasks(request, response)) return;
   if (await privateChat(request, response)) return;
   if (await privateWorkspaces(request, response)) return;
   // Validate the raw path, without URL normalization that could hide traversal.

@@ -3,7 +3,7 @@ import './Actions.css';
 import { createLabApi } from './lab-api';
 
 const TYPES = {
-  read: 'Lectura', write: 'Escritura', command: 'Comando', test: 'Prueba',
+  task_step: 'Paso de tarea', read: 'Lectura', write: 'Escritura', command: 'Comando', test: 'Prueba',
   docker: 'Docker', sql: 'SQL', git: 'Git',
 };
 
@@ -51,7 +51,7 @@ function ActionCard({ action, onDecision, busy, processing }) {
           {new Date(action.dateTime).toLocaleString('es')}
         </time>
       )}
-      {action.status === 'pending' && action.type === 'read' && (
+      {action.status === 'pending' && ['read','task_step'].includes(action.type) && (
         <div className="action-card-buttons">
           <button type="button" className="action-button action-button--primary"
             disabled={busy} onClick={() => onDecision(action, 'approve_once')}>
@@ -129,10 +129,10 @@ export default function Actions({ csrfToken, onSessionExpired }) {
   }, [loadActions]);
 
   async function decide(action, decision) {
-    if (busyRef.current || loading || action.status !== 'pending' || action.type !== 'read') return;
+    if (busyRef.current || loading || action.status !== 'pending' || !['read','task_step'].includes(action.type)) return;
     busyRef.current = true;
     if (decision === 'approve_once' && !window.confirm(
-      `El agente podrá leer ${action.resources.length} archivo(s) una sola vez. ¿Deseas permitirlo?`,
+      action.type === 'task_step' ? `Se autorizará una vez: ${action.reason} No ejecuta archivos ni comandos.` : `El agente podrá leer ${action.resources.length} archivo(s) una sola vez. ¿Deseas permitirlo?`,
     )) {
       busyRef.current = false;
       return;

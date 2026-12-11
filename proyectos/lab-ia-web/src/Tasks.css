@@ -1,0 +1,11 @@
+.tasks-panel { flex: 1; min-width: 0; padding: 24px; overflow-wrap: anywhere; }
+.tasks-panel h1 { font-size: 22px; }
+.task-card { border: 1px solid var(--border); background: var(--bg-panel); padding: 20px; margin: 20px 0; border-radius: 10px; }
+.task-card label { display: block; margin: 12px 0 6px; }
+.task-card input, .task-card textarea, .task-card select { width: 100%; max-width: 100%; min-height: 44px; padding: 8px; color: var(--text); background: var(--bg-main); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.tasks-panel button { min-height: 44px; max-width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-main); color: var(--text); }
+.task-controls { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.tasks-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tasks-panel input:focus-visible, .tasks-panel select:focus-visible { outline: 2px solid var(--qwen-primary); outline-offset: 3px; }
+.tasks-notice { margin: 12px 0; color: var(--muted); }
+@media(max-width: 680px) { .tasks-panel { padding: 16px; } .task-card { padding: 12px; } .task-controls button { width: 100%; } }
