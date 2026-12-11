@@ -168,6 +168,7 @@ export function runProposalGit(workspace, args, { input, deadline = Date.now() +
 const fileHelperMessages = Object.freeze({
   FILE_OPERATION_TIMEOUT: 'File operation timed out.',
   FILE_VALIDATION_FAILED: 'File validation failed.',
+  FILE_NOT_AVAILABLE: 'File unavailable.',
   AUTHORIZED_CATALOG_TOO_LARGE: 'Authorized catalog too large.',
   SELECTED_FILE_TOO_LARGE: 'Selected file too large.',
   SELECTED_CONTENT_TOO_LARGE: 'Selected content too large.',
@@ -194,12 +195,13 @@ function checkFileDeadline(deadline) {
 
 // Caller supplies a stage-0 regular-file mode established from Git.
 // Returned handle belongs to the caller and must always be closed.
-export async function openTrackedRegularFile(workspace, path, mode, deadline) {
+export async function openTrackedRegularFile(workspace, path, mode, deadline, { pinOnly = false } = {}) {
   let directory;
   let file;
   try {
     checkFileDeadline(deadline);
-    if (!validProposalPath(path) || !['100644', '100755'].includes(mode)) throw fileHelperError();
+    if (!validProposalPath(path) || !['100644', '100755'].includes(mode)
+      || (pinOnly && process.platform !== 'linux')) throw fileHelperError();
     directory = await open(workspace, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     const components = path.split('/');
     for (const name of components.slice(0, -1)) {
@@ -212,7 +214,8 @@ export async function openTrackedRegularFile(workspace, path, mode, deadline) {
     }
     checkFileDeadline(deadline);
     file = await open(`/proc/self/fd/${directory.fd}/${components.at(-1)}`,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      pinOnly ? 0x200000 | constants.O_NOFOLLOW // Linux O_PATH: inspect without opening a device/FIFO for I/O.
+        : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     if (!(await file.stat()).isFile()) throw fileHelperError();
     checkFileDeadline(deadline);
     await directory.close();
@@ -221,6 +224,7 @@ export async function openTrackedRegularFile(workspace, path, mode, deadline) {
     file = undefined;
     return result;
   } catch (error) {
+    if (pinOnly && ['ENOENT', 'ENOTDIR'].includes(error.code)) throw fileHelperError('FILE_NOT_AVAILABLE');
     throw sanitizeFileHelperError(error);
   } finally {
     await file?.close().catch(() => {});

@@ -4,6 +4,7 @@ import { createSecurityStore } from './security-store.js';
 import { createAuthHandler } from './auth.js';
 import { createConversationProjects } from './conversation-projects.js';
 import { createTaskStore, combineActionStores } from './task-store.js';
+import { createTaskFileReader } from './task-file-reader.js';
 import { createTaskRoutes } from './task-routes.js';
 import { createPrivateChatRoutes } from './chat-routes.js';
 import { createPrivateWorkspaceRoutes } from './workspace-routes.js';
@@ -375,7 +376,9 @@ const chat = createChatHandler({ database, json, turns, requestReadPermission,
 const addUserMessage = createPublicMessageHandler({ database, chat, json });
 
 const securityStore = createSecurityStore();
-const tasks = createTaskStore({ getActiveProject: () => conversationProjects.activeContext() });
+const tasks = createTaskStore({ getActiveProject: () => conversationProjects.activeContext(),
+  fileReader: createTaskFileReader({ getProject: () => conversationProjects.capture(), locks: proposalLocks }),
+});
 const privateTasks = createTaskRoutes({ store: tasks, securityStore, json });
 const actions = createActionHandlers({ store: combineActionStores(actionStore, tasks), securityStore, json, onDecision: readContinuation.notifyDecision });
 const auth = createAuthHandler({ store: securityStore, json });

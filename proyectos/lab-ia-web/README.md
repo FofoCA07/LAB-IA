@@ -61,7 +61,7 @@ SQLite y del código anterior, con autorización separada. Retirar el código no
 borra la tabla adicional ni recupera mensajes posteriores desde un respaldo viejo.
 
 
-## Tareas supervisadas (LAB-AUTO-01, candidato no desplegado)
+## Tareas supervisadas (LAB-AUTO-01 y LAB-AUTO-02, no desplegadas)
 
 La sección Tareas utiliza planes explícitos de 1 a 8 pasos. No planifica con IA.
 El servidor captura el proyecto activo mediante el verificador de LAB-WEB-03;
@@ -74,10 +74,12 @@ Acciones cerradas implementadas:
   comprobando un mínimo explícito. El resultado no reproduce el texto.
 - `review_plan`: contar pasos del plan y pasos anteriores realmente completados.
 
-Son operaciones reales y puras sobre datos en memoria; no leen ni escriben
-archivos del proyecto, no ejecutan shell, Git, OpenCode, Ollama ni inferencia.
-Las pruebas sustituyen exclusivamente el proveedor de contexto y las sesiones;
-no demuestran ejecución remota ni tareas de programación autónomas.
+Las tres acciones originales son puras. LAB-AUTO-02 añade lectura controlada y
+consulta de su resultado; no se escribe contenido del proyecto ni se ejecutan
+shell, OpenCode, Ollama o inferencia. Git se consulta solo con argumentos fijos
+de lectura de metadata. Las pruebas usan archivos reales en fixtures temporales
+y sustituyen el catálogo Git y el proveedor de contexto, sin crear commits.
+No demuestran ejecución remota ni programación autónoma.
 
 Cada paso requiere una aprobación nueva desde Tareas o desde Acciones, mediante
 el endpoint privado existente `/api/actions/decision`. La aprobación expira a los
@@ -94,10 +96,10 @@ imponer estados, ejecutar comandos o seleccionar rutas arbitrarias.
 
 Ciclo: lista → esperando aprobación → ejecutando → lista/finalizada. Denegar o
 expirar pausa; fallar registra un error sanitizado. Reanudar no ejecuta nada;
-reintentar un paso puro fallido exige otra aprobación (máximo 3 intentos).
+reintentar un paso fallido exige otra aprobación (máximo 3 intentos).
 Pausar/cancelar durante una comprobación pendiente impide publicar un resultado
 obsoleto y espera su resolución; no promete interrumpir procesos externos.
-No hay pasos externos ni operaciones diferidas en esta versión.
+No hay ejecución remota ni operaciones diferidas en esta versión.
 
 El registro es **volátil**: tareas, entradas, resultados, aprobaciones e historial
 solo existen en memoria del backend. Reiniciarlo pierde todo y nunca reanuda
@@ -108,11 +110,82 @@ incorporar efectos externos mientras se dependa de esta recuperación volátil.
 Logout desmonta la vista y elimina sus campos de memoria del navegador; no elimina
 las tareas compartidas del backend ni constituye una orden de cancelación global.
 Una sesión revocada no puede autorizar ni completar un paso pendiente.
+Los contenidos de lectura permanecen en memoria como parte del registro compartido
+de tareas hasta terminar la instancia; logout no purga ese registro del backend.
 
 La observación es manual, sin polling ni trabajos en background. La interfaz
 muestra pasos comprobados y resultados, sin porcentajes estimados. Frontend y
 backend se deben revisar conjuntamente; esto no autoriza iniciar servicios ni
-desplegar. La primera capacidad pendiente para programación real es un adaptador
-acotado de lectura, ligado al workspace y a las aprobaciones existentes, con
-pruebas de identidad y límites de acceso. Escritura, shell y ejecución remota
-continúan deshabilitadas. Meta A permanece pospuesta y en NO-GO productivo.
+desplegar. El adaptador de lectura se incorpora en LAB-AUTO-02, sin activar escritura, shell
+ni ejecución remota. No se han añadido agentes autónomos ni persistencia nueva. Meta A permanece pospuesta y en NO-GO productivo.
+
+
+## Lectura de tareas (LAB-AUTO-02)
+
+`read_file` recibe exclusivamente `{path}` relativo al proyecto; no recibe rutas
+absolutas, workspace del cliente ni comandos. `inspect_read_result` recibe
+`{sourceStep}` (posición empezando en 1), necesariamente un `read_file` anterior
+de la misma tarea. Cada paso exige otra aprobación, incluso la consulta de un
+resultado ya leído. No hay referencias entre tareas ni búsqueda libre de archivos. Los eventos de
+aprobación, ejecución y error llevan stepId y se muestran con el número de paso.
+
+Política inicial: un archivo rastreado por Git, en etapa 0, modo regular. Rutas
+ASCII de hasta 240 caracteres, componentes de hasta 80, sin traversal, vacíos,
+barras invertidas, escapes URL o nombres ocultos. Extensiones permitidas: txt, md,
+js, jsx, mjs, cjs, ts, tsx, css, html, py, cs, java, go, rs, c, h y cpp. Se rechazan
+rutas de secretos/credenciales/tokens/keys, config, auth, cachés, dependencias,
+logs, builds y respaldos; la lista exacta está en `shared/task-file-contract.js`.
+No se admiten JSON/YAML, binarios, dispositivos, FIFO ni enlaces duros múltiples.
+Todos los symlinks se rechazan, incluso si apuntan dentro del proyecto.
+
+La preparación verifica únicamente metadata, sin leer contenido. La aprobación
+se liga a tarea/paso/acción/ruta/proyecto/versión/expiración y a una identidad
+privada de archivo (inode, dispositivo, modo, enlaces, tamaño y tiempos).
+Si cambia el archivo después de preparar la aprobación, falla; un reintento
+explícito requiere otra aprobación que capture su estado nuevo.
+
+Se reutiliza el opener por descriptores del lector de propuestas, con opción
+interna `pinOnly` Linux O_PATH: comprobar que sea regular no abre un dispositivo
+para E/S. La lectura posterior sigue solo ese descriptor propio. El recorrido
+por componentes usa O_NOFOLLOW y un descriptor raíz verificado contra la
+identidad LAB-WEB-03, no un prefijo de texto. Se comprueban nuevamente archivo,
+root, catálogo y proyecto antes de publicar. Si Linux/procfs/apertura segura no
+están disponibles, se rechaza; no hay fallback a una apertura insegura.
+Se comparten locks con propuestas y activación del backend.
+
+Máximo de archivo: 64 KiB. Se valida texto UTF-8 estricto y controles; se devuelve
+un máximo de 8 KiB de prefijo, sin cortar caracteres. Se distinguen `complete` y
+`truncated`, con bytes de origen/devueltos. Archivos mayores de 64 KiB se rechazan.
+El paso posterior procesa solo ese prefijo retenido, preserva la indicación de
+truncamiento y devuelve cuentas, sin duplicar contenido ni volver al filesystem.
+Con 32 tareas y 8 pasos el contenido retenido queda acotado a 2 MiB (más metadata,
+escapado JSON y estructuras de memoria). No hay persistencia ni purga por logout.
+
+Errores: archivo rechazado, no disponible, cambiado, demasiado grande, binario,
+posible contenido sensible, temporal o entorno no soportado. No se exponen
+mensajes de sistema, rutas absolutas ni el contenido rechazado en logs/errores.
+La interfaz presenta texto escapado, no HTML ejecutable. Un detector conservador
+rechaza patrones de claves/credenciales evidentes; no es una garantía DLP. El
+operador debe aprobar solo código/documentación que esté autorizado a consultar:
+un archivo con nombre inocuo también podría contener información confidencial.
+
+Se revalidan sesión, cancelación y plazo entre operaciones/chunks. El límite de
+observación es 10 s, comprobado en checkpoints; no se promete abortar de inmediato
+una llamada al kernel bloqueada. La tarea conserva sus recursos hasta resolver
+la operación y descarta contenido si pierde autorización o contexto. No hay un
+trabajo remoto ni proceso externo que cancelar. Solo hay reintentos explícitos
+con nueva autorización (máximo 3 intentos).
+
+Los locks coordinan el backend, no a otros programas. No se afirma impedir toda
+modificación externa, montaje o ataque de un administrador privilegiado al
+filesystem; la lectura puede actualizar atime según su configuración. Se detectan
+sustituciones y cambios observados; ante incertidumbre no se publica resultado.
+
+Para despliegue futuro se deben actualizar juntos frontend, backend y shared;
+verificar el opener en el filesystem de destino, permisos de lectura y Git de
+metadata sin hooks/fsmonitor. No desplegar con frontend antiguo que desconoce
+las nuevas acciones. Esta fase no inicia index.js, no ejecuta migración ni accede
+a SQLite productivo. La inicialización previa de LAB-WEB-03 y sus respaldos siguen
+requiriendo un plan/autorización separados. Retirar código no revierte datos de
+SQLite ni recupera tareas volátiles; no borrar tablas ni HOME como rollback.
+La aceptación usa datos sintéticos y no autoriza despliegue. Meta A sigue pospuesta.

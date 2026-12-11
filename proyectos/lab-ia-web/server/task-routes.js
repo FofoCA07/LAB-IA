@@ -19,7 +19,7 @@ export function createTaskRoutes({ store, securityStore, json }) {
         guard(request); json(response, match ? 200 : 201, result);
       } else throw new AuthRequestError(405);
     } catch (error) {
-      if (!response.headersSent && !response.destroyed) json(response, error instanceof AuthRequestError ? error.status : [400,404,409,503].includes(error.status) ? error.status : 500,
+      if (!response.headersSent && !response.destroyed) json(response, error instanceof AuthRequestError ? error.status : [400,404,409,422,503].includes(error.status) ? error.status : 500,
         { error: 'No se pudo autorizar o completar la operación. Revisa el estado y el proyecto.' });
     }
     return true;

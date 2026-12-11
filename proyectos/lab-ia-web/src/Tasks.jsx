@@ -1,27 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createLabApi } from './lab-api';
 import './Tasks.css';
-import {taskActions as names,taskStates as states,explicitTaskPlan,parseTaskList} from './task-plan.js';
+import {taskActions as names,taskStates as states,explicitTaskPlan,parseTaskList,taskApprovalDescription,canRetryTask} from './task-plan.js';
 
 export default function Tasks({ csrfToken, onSessionExpired }) {
   const api = useMemo(() => createLabApi(csrfToken, onSessionExpired), [csrfToken, onSessionExpired]);
   const [tasks,setTasks] = useState([]),[objective,setObjective] = useState('');
   const [steps,setSteps] = useState(['verify_context','measure_text','review_plan']);
+  const [parameters,setParameters] = useState([{}, {}, {}]);
   const [sample,setSample] = useState('Texto sintético para comprobar el paso.');
   const [error,setError] = useState(''),[loading,setLoading] = useState(true),[busy,setBusy] = useState(false),[approving,setApproving] = useState(false);
   const pending = useRef(false),approvalPending = useRef(false),mounted = useRef(false);
+  const requestVersion=useRef(0);
   const load = useCallback(async () => {
+    const version=++requestVersion.current;
     const response = await api.privateGet('/api/lab/api/tasks');
     if (!response.ok) throw Error();
     const data = await response.json();
     const next=parseTaskList(data);
-    if(mounted.current)setTasks(next);
+    if(mounted.current&&version===requestVersion.current)setTasks(next);
   },[api]);
   useEffect(() => {
     mounted.current=true;
     void load().catch(()=>{if(mounted.current)setError('No se pudieron consultar las tareas.');})
       .finally(()=>{if(mounted.current)setLoading(false);});
-    return()=>{mounted.current=false;};
+    return()=>{mounted.current=false;requestVersion.current+=1;};
   },[load]);
   async function mutate(path,body) {
     if(pending.current)return;
@@ -35,7 +38,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   }
   async function create(event) {
     event.preventDefault();
-    await mutate('/api/lab/api/tasks',explicitTaskPlan(objective,steps,sample));
+    await mutate('/api/lab/api/tasks',explicitTaskPlan(objective,steps,sample,parameters));
   }
   async function control(task,command) {
     // While an approval is checking metadata, pause/cancel first obtain its actual version.
@@ -48,7 +51,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   }
   async function approve(task) {
     if(approvalPending.current||pending.current||!task.approvalId)return;
-    if(!window.confirm('Permitir una sola vez el siguiente paso de esta tarea en el proyecto indicado. No ejecuta archivos ni comandos.'))return;
+    if(!window.confirm(taskApprovalDescription(task)))return;
     approvalPending.current=true;setApproving(true);setError('');
     try {
       const response=await api.privatePost('/api/lab/api/actions/decision',{actionId:task.approvalId,decision:'approve_once'});
@@ -58,8 +61,8 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   }
   return <main className="tasks-panel" aria-labelledby="tasks-title">
     <h1 id="tasks-title">Tareas supervisadas</h1>
-    <p>Planes explícitos, sin planificación IA. Solo verificaciones de contexto y cálculos en memoria. No modifica archivos ni ejecuta comandos.</p>
-    <p className="tasks-notice">Estado volátil: reiniciar el backend pierde tareas y aprobaciones. No hay recuperación automática ni trabajos remotos.</p>
+    <p>Planes explícitos, sin planificación IA. Verificaciones y lectura autorizada de texto del proyecto. No escribe archivos ni ejecuta comandos.</p>
+    <p className="tasks-notice">Estado volátil: reiniciar el backend pierde tareas y aprobaciones. Los contenidos leídos también viven en memoria. No hay recuperación automática ni trabajos remotos.</p>
     <form onSubmit={event=>void create(event)} className="task-card">
       <label htmlFor="task-objective">Objetivo</label>
       <input id="task-objective" value={objective} onChange={e=>setObjective(e.target.value)} maxLength={500} required disabled={busy||approving}/>
@@ -70,10 +73,22 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
         <select id={`task-step-${index}`} value={action} disabled={busy||approving} onChange={e=>setSteps(old=>old.map((value,i)=>i===index?e.target.value:value))}>
           {Object.entries(names).map(([id,label])=><option key={id} value={id}>{label}</option>)}
         </select>
-        <button type="button" disabled={steps.length===1||busy||approving} onClick={()=>setSteps(old=>old.filter((_,i)=>i!==index))} aria-label={`Quitar paso ${index+1}`}>Quitar</button>
+        {action==='read_file'&&<>
+          <label htmlFor={`task-path-${index}`}>Archivo relativo del paso {index+1}</label>
+          <input id={`task-path-${index}`} value={parameters[index]?.path??'README.md'} maxLength={240}
+            disabled={busy||approving} onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,path:e.target.value}:value))}
+            aria-describedby={`task-path-help-${index}`} required />
+          <p id={`task-path-help-${index}`} className="tasks-notice">Solo texto rastreado por Git. Sin ocultos, secretos ni symlinks. Archivo máximo 64 KiB; resultado máximo 8 KiB.</p>
+        </>}
+        {action==='inspect_read_result'&&<>
+          <label htmlFor={`task-source-${index}`}>Número del paso de lectura anterior</label>
+          <input id={`task-source-${index}`} type="number" min={1} max={Math.max(1,index)} value={parameters[index]?.sourceStep??1}
+            disabled={busy||approving} onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,sourceStep:Number(e.target.value)}:value))} required />
+        </>}
+        <button type="button" disabled={steps.length===1||busy||approving} onClick={()=>{setSteps(old=>old.filter((_,i)=>i!==index));setParameters(old=>old.filter((_,i)=>i!==index));}} aria-label={`Quitar paso ${index+1}`}>Quitar</button>
       </li>)}</ol>
       <div className="task-controls">
-        <button type="button" disabled={steps.length>=8||busy||approving} onClick={()=>setSteps(old=>[...old,'verify_context'])}>Añadir paso</button>
+        <button type="button" disabled={steps.length>=8||busy||approving} onClick={()=>{setSteps(old=>[...old,'verify_context']);setParameters(old=>[...old,{}]);}}>Añadir paso</button>
         <button disabled={!objective.trim()||busy||approving}>Crear en proyecto activo verificado</button>
       </div>
     </form>
@@ -88,7 +103,13 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
       <ol>{task.steps.map(step=><li key={step.id}>
         <strong>{step.label}</strong> · {step.state} · Intentos: {step.attempts}
         {step.action==='measure_text'&&<p>Entrada: {step.inputSummary.characters} caracteres; mínimo {step.inputSummary.minLength}.</p>}
-        {step.result&&<pre aria-label="Resultado verificado">{JSON.stringify(step.result,null,2)}</pre>}
+        {step.action==='read_file'&&<p>Archivo: {step.inputSummary.path} · Permiso: leer una vez · Máximo devuelto: 8 KiB.</p>}
+        {step.action==='inspect_read_result'&&<p>Fuente: paso {step.inputSummary.sourceStep}, dentro de esta tarea.</p>}
+        {step.result&&step.action==='read_file'?<>
+          <p role="status">{step.result.outcome==='truncated'?'Resultado truncado':'Lectura completa'}: {step.result.returnedBytes} de {step.result.sourceBytes} bytes.</p>
+          {step.result.outcome==='truncated'&&<p className="tasks-notice">Se muestra solo el prefijo autorizado. Los pasos posteriores no reciben el resto del archivo.</p>}
+          <pre className="task-read-content" tabIndex={0} aria-label={`Contenido autorizado de ${step.result.path}`}>{step.result.content}</pre>
+        </>:step.result&&<pre aria-label="Resultado verificado">{JSON.stringify(step.result,null,2)}</pre>}
         {step.error&&<p>{step.error}</p>}
       </li>)}</ol>
       <div className="task-controls">
@@ -96,10 +117,10 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
         {task.state==='awaiting_approval'&&<button disabled={busy||approving} onClick={()=>void approve(task)}>Permitir siguiente paso una vez</button>}
         {['ready','awaiting_approval','running'].includes(task.state)&&<button disabled={busy} onClick={()=>void control(task,'pause')}>Pausar</button>}
         {task.state==='paused'&&<button disabled={busy||approving} onClick={()=>void control(task,'resume')}>Reanudar sin ejecutar</button>}
-        {task.state==='failed'&&<button disabled={busy||approving} onClick={()=>void control(task,'retry')}>Preparar reintento con nueva aprobación</button>}
+        {task.state==='failed'&&<button disabled={busy||approving||!canRetryTask(task)} onClick={()=>void control(task,'retry')}>Preparar reintento con nueva aprobación</button>}
         {!['completed','failed','cancelled','cancelling'].includes(task.state)&&<button disabled={busy} onClick={()=>void control(task,'cancel')}>Cancelar antes de nuevas acciones</button>}
       </div>
-      <details><summary>Historial de transiciones</summary><ol>{task.history.map(item=><li key={item.version}>{item.at}: {states[item.state]} ({item.event})</li>)}</ol></details>
+      <details><summary>Historial de transiciones</summary><ol>{task.history.map(item=><li key={item.version}>{item.at}: {states[item.state]} ({item.stepId?`Paso ${task.steps.findIndex(step=>step.id===item.stepId)+1}: `:''}{item.event})</li>)}</ol></details>
     </article>)}</div>
   </main>;
 }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { validTaskFilePath, taskReadLimits, validTaskReadResult } from '../shared/task-file-contract.js';
+import { taskReadError } from './task-file-reader.js';
 
-const labels = { verify_context: 'Verificar contexto del proyecto', measure_text: 'Medir texto suministrado', review_plan: 'Resumir avance del plan' };
+const labels = { verify_context: 'Verificar contexto del proyecto', measure_text: 'Medir texto suministrado', review_plan: 'Resumir avance del plan', read_file: 'Leer archivo autorizado', inspect_read_result: 'Consultar resultado de lectura' };
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max
@@ -12,27 +14,33 @@ export const taskActionLabels = Object.freeze(labels);
 export function validateTaskPlan(input) {
   if (!exact(input, ['objective', 'steps']) || !text(input.objective, 500)
     || !Array.isArray(input.steps) || input.steps.length < 1 || input.steps.length > 8) throw reject(400);
-  const steps = input.steps.map(step => {
-    if (!exact(step, ['action', 'params']) || !Object.hasOwn(labels, step.action)) throw reject(400);
+  const steps = input.steps.map((step, index) => {
+    if (!exact(step, ['action', 'params']) || typeof step.action !== 'string' || !Object.hasOwn(labels, step.action)) throw reject(400);
     if (step.action === 'measure_text') {
       if (!exact(step.params, ['text', 'minLength']) || typeof step.params.text !== 'string' || step.params.text.length > 2000
         || step.params.text.includes('\0') || !Number.isSafeInteger(step.params.minLength)
         || step.params.minLength < 0 || step.params.minLength > 2000) throw reject(400);
+    } else if (step.action === 'read_file') {
+      if (!exact(step.params, ['path']) || !validTaskFilePath(step.params.path)) throw reject(400);
+    } else if (step.action === 'inspect_read_result') {
+      if (!exact(step.params, ['sourceStep']) || !Number.isSafeInteger(step.params.sourceStep)
+        || step.params.sourceStep < 1 || step.params.sourceStep > index
+        || input.steps[step.params.sourceStep - 1]?.action !== 'read_file') throw reject(400);
     } else if (!exact(step.params, [])) throw reject(400);
     return { action: step.action, params: structuredClone(step.params) };
   });
   return { objective: input.objective.trim(), steps };
 }
 
-// Volatile, bounded records. No scheduler, process execution, filesystem or model.
-export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 32, approvalTtl = 300_000 }) {
+// Volatile, bounded records. File I/O is delegated only to the closed, approved reader; no scheduler or commands.
+export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 32, approvalTtl = 300_000, fileReader = null }) {
   if (typeof getActiveProject !== 'function' || !Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 64
     || !Number.isSafeInteger(approvalTtl) || approvalTtl < 1 || approvalTtl > 600_000) throw new Error('Configuración de tareas inválida.');
   const tasks = new Map(), approvals = new Map();
   const timestamp = () => new Date(now()).toISOString();
-  function transition(task, state, event) {
+  function transition(task, state, event, step = null) {
     task.state = state; task.version++; task.updatedAt = timestamp();
-    task.history.push({ version: task.version, state, event, at: task.updatedAt });
+    task.history.push({ version: task.version, state, event, at: task.updatedAt, ...(step ? { stepId: step.id } : {}) });
   }
   function invalidate(task) {
     for (const approval of approvals.values()) if (approval.taskId === task.id && approval.state === 'pending') approval.state = 'expired';
@@ -42,15 +50,17 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
     for (const approval of approvals.values()) if (approval.state === 'pending' && now() >= approval.until) {
       approval.state = 'expired';
       const task = tasks.get(approval.taskId);
-      if (task?.approvalId === approval.actionId) { task.approvalId = null; transition(task, 'paused', 'approval_expired'); }
+      if (task?.approvalId === approval.actionId) { task.approvalId = null; transition(task, 'paused', 'approval_expired', task.steps.find(step => step.id === approval.stepId)); }
     }
   }
   function view(task) {
     return structuredClone({ id: task.id, objective: task.objective, project: task.project, state: task.state, version: task.version,
       createdAt: task.createdAt, updatedAt: task.updatedAt, history: task.history, error: task.error,
       approvalId: task.approvalId, completedSteps: task.steps.filter(step => step.state === 'completed').length,
-      steps: task.steps.map(({ id, action, params, state, result, error, attempts }) => ({ id, action, label: labels[action], state, result, error, attempts,
-        inputSummary: action === 'measure_text' ? { characters: params.text.length, minLength: params.minLength } : {} })) });
+      steps: task.steps.map(({ id, action, params, state, result, error, errorCode, attempts }) => ({ id, action, label: labels[action], state, result, error, errorCode, attempts,
+        inputSummary: action === 'measure_text' ? { characters: params.text.length, minLength: params.minLength }
+          : action === 'read_file' ? { path: params.path, permission: 'read_once', maxFileBytes: taskReadLimits.fileBytes, maxResultBytes: taskReadLimits.resultBytes }
+            : action === 'inspect_read_result' ? { sourceStep: params.sourceStep } : {} })) });
   }
   async function checkProject(project, authorize) {
     authorize();
@@ -68,7 +78,7 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
       if (tasks.size >= maxTasks) throw reject(503);
       const task = { id: randomUUID(), objective: plan.objective, project, state: 'ready', version: 0,
         createdAt: timestamp(), updatedAt: timestamp(), history: [], error: null, approvalId: null, busy: false,
-        steps: plan.steps.map(step => ({ ...step, id: randomUUID(), state: 'pending', attempts: 0, result: null, error: null })) };
+        steps: plan.steps.map(step => ({ ...step, id: randomUUID(), state: 'pending', attempts: 0, result: null, error: null, errorCode: null })) };
       transition(task, 'ready', 'created'); tasks.set(task.id, task); return view(task);
     },
     list() { expire(); return [...tasks.values()].map(view); },
@@ -90,28 +100,46 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
       if (command === 'retry' && task.state === 'failed' && !task.busy) {
         const step = task.steps.find(step => step.state === 'failed');
         if (!step || step.attempts >= 3) throw reject();
-        step.state = 'pending'; step.error = null; task.error = null;
+        step.state = 'pending'; step.error = null; step.errorCode = null; task.error = null;
         transition(task, 'ready', 'retry_requested'); return view(task);
       }
       if (command !== 'request_step' || task.state !== 'ready' || task.busy) throw reject();
       const version = task.version; task.busy = true;
+      let preparingStep;
       try {
         await checkProject(task.project, authorize);
         if (task.version !== version || task.state !== 'ready') throw reject();
         const step = task.steps.find(step => step.state === 'pending'); if (!step) throw reject();
+        preparingStep = step;
+        let binding = null;
+        if (step.action === 'read_file') {
+          if (!fileReader) throw reject(503);
+          binding = await fileReader.prepare(task.project, step.params.path, () => {
+            authorize();
+            if (task.version !== version || task.state !== 'ready') throw reject();
+          });
+          if (task.version !== version || task.state !== 'ready') throw reject();
+        }
         // Bound receipts as well as tasks; approval IDs are never recycled.
         if (approvals.size >= 512) throw reject(503);
-        transition(task, 'awaiting_approval', 'approval_requested');
+        transition(task, 'awaiting_approval', 'approval_requested', step);
         const actionId = randomUUID(); task.approvalId = actionId;
         approvals.set(actionId, { actionId, taskId: task.id, stepId: step.id, action: step.action, projectId: task.project.id,
-          version: task.version, state: 'pending', until: now() + approvalTtl, createdAt: timestamp() });
+          binding, paramsSignature: JSON.stringify(step.params), version: task.version, state: 'pending', until: now() + approvalTtl, createdAt: timestamp() });
         return view(task);
       } catch (error) {
         if (task.version === version && task.state === 'ready') {
-          task.error = 'No se verificó la admisión, sesión o proyecto. No se publicó una aprobación.';
-          transition(task, 'paused', 'admission_failed');
+          const info = taskReadError(error);
+          if (preparingStep?.action === 'read_file' && !error.status) {
+            preparingStep.state = 'failed'; preparingStep.attempts++;
+            preparingStep.error = info.message; preparingStep.errorCode = info.code; task.error = info.message;
+            transition(task, 'failed', 'read_preparation_failed', preparingStep);
+          } else {
+            task.error = 'No se verificó la admisión, sesión o proyecto. No se publicó una aprobación.';
+            transition(task, 'paused', 'admission_failed');
+          }
         }
-        throw error;
+        throw error.status ? error : reject(422);
       } finally { task.busy = false; }
     },
     ownsApproval(id) { return approvals.has(id); },
@@ -121,8 +149,8 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
         const task = find(approval.taskId), step = task.steps.find(step => step.id === approval.stepId);
         return { actionId: approval.actionId, taskId: task.id, stepId: step.id, version: approval.version,
           action: step.action, agentId: 'folab-supervised', agentName: 'FOLAB supervisado', type: 'task_step',
-          projectName: task.project.name, reason: `Tarea ${task.id}, paso ${task.steps.indexOf(step) + 1}: ${labels[step.action]}. Versión ${approval.version}.`,
-          resources: [labels[step.action], ...(step.action === 'measure_text' ? [`Texto suministrado: ${step.params.text.length} caracteres; mínimo ${step.params.minLength}.`] : [])],
+          projectName: task.project.name, reason: `Tarea ${task.id}, paso ${task.steps.indexOf(step) + 1}: ${labels[step.action]}.${step.action === 'read_file' ? ` Archivo: ${step.params.path}. Solo lectura.` : step.action === 'inspect_read_result' ? ` Resultado del paso ${step.params.sourceStep}.` : ''} Versión ${approval.version}.`,
+          resources: [labels[step.action], ...(step.action === 'measure_text' ? [`Texto suministrado: ${step.params.text.length} caracteres; mínimo ${step.params.minLength}.`] : []), ...(step.action === 'read_file' ? [`Archivo: ${step.params.path}; READ una vez; máximo ${taskReadLimits.fileBytes} bytes de archivo, ${taskReadLimits.resultBytes} bytes devueltos.`] : []), ...(step.action === 'inspect_read_result' ? [`Resultado previo del paso ${step.params.sourceStep} de esta misma tarea.`] : [])],
           state: approval.state, createdAt: approval.createdAt, expiresAt: new Date(approval.until).toISOString() };
       }) };
     },
@@ -133,14 +161,15 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
       if (!approval || approval.state !== 'pending') return { status: 409, body: { error: 'Aprobación no disponible.' } };
       const task = find(approval.taskId), step = task.steps.find(step => step.id === approval.stepId);
       if (task.state !== 'awaiting_approval' || task.version !== approval.version || task.approvalId !== approval.actionId
-        || approval.projectId !== task.project.id || approval.action !== step.action || step.state !== 'pending') return { status: 409, body: { error: 'Aprobación obsoleta.' } };
+        || approval.projectId !== task.project.id || approval.action !== step.action || approval.paramsSignature !== JSON.stringify(step.params) || step.state !== 'pending') return { status: 409, body: { error: 'Aprobación obsoleta.' } };
       authorize();
       if (body.decision === 'deny') {
-        approval.state = 'denied'; task.approvalId = null; transition(task, 'paused', 'approval_denied'); return { status: 200, body: { state: 'denied' } };
+        approval.state = 'denied'; task.approvalId = null; transition(task, 'paused', 'approval_denied', step); return { status: 200, body: { state: 'denied' } };
       }
       approval.state = 'running'; task.approvalId = null; step.state = 'running'; step.attempts++;
-      task.busy = true; transition(task, 'running', 'step_started'); const version = task.version;
-      const check = async () => { await checkProject(task.project, authorize); if (task.version !== version) throw reject(); if (now() >= approval.until) throw reject(); };
+      task.busy = true; transition(task, 'running', 'step_started', step); const version = task.version;
+      const guardStep = () => { authorize(); if (task.version !== version || now() >= approval.until) throw reject(); };
+      const check = async () => { guardStep(); await checkProject(task.project, authorize); guardStep(); };
       try {
         await check();
         let result;
@@ -148,19 +177,31 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
         else if (step.action === 'measure_text') {
           if (step.params.text.length < step.params.minLength) throw reject();
           result = { characters: step.params.text.length, lines: step.params.text.split('\n').length, meetsMinimum: true };
+        } else if (step.action === 'read_file') {
+          if (!fileReader || !approval.binding) throw reject();
+          result = await fileReader.read(task.project, step.params.path, approval.binding, guardStep);
+          if (!validTaskReadResult(result) || result.path !== step.params.path) throw reject();
+        } else if (step.action === 'inspect_read_result') {
+          const source = task.steps[step.params.sourceStep - 1];
+          if (source.state !== 'completed' || !validTaskReadResult(source.result)) throw reject();
+          result = { sourceStep: step.params.sourceStep, path: source.result.path, sourceOutcome: source.result.outcome,
+            returnedBytes: source.result.returnedBytes, characters: source.result.content.length, lines: source.result.content.split('\n').length };
         } else result = { totalSteps: task.steps.length, previouslyCompleted: task.steps.filter(step => step.state === 'completed').length };
         await check();
         step.result = result; step.state = 'completed'; approval.state = 'completed';
-        transition(task, task.steps.every(step => step.state === 'completed') ? 'completed' : 'ready', 'step_completed');
+        transition(task, task.steps.every(step => step.state === 'completed') ? 'completed' : 'ready', 'step_completed', step);
         return { status: 200, body: { state: 'completed', taskId: task.id, stepId: step.id } };
       } catch (error) {
         approval.state = 'failed'; step.result = null;
         if (['pausing', 'cancelling'].includes(task.state)) {
           step.state = task.state === 'pausing' ? 'pending' : 'cancelled';
-          transition(task, task.state === 'pausing' ? 'paused' : 'cancelled', 'step_stopped_safely');
+          transition(task, task.state === 'pausing' ? 'paused' : 'cancelled', 'step_stopped_safely', step);
         } else {
-          step.state = 'failed'; step.error = 'STEP_NOT_VERIFIED'; task.error = 'No se pudo verificar el paso, la sesión o el contexto.';
-          transition(task, 'failed', 'step_failed');
+          step.state = 'failed';
+          if (step.action === 'read_file') {
+            const info = taskReadError(error); step.error = info.message; step.errorCode = info.code; task.error = info.message;
+          } else { step.error = 'STEP_NOT_VERIFIED'; task.error = 'No se pudo verificar el paso, la sesión o el contexto.'; }
+          transition(task, 'failed', 'step_failed', step);
         }
         return { status: error.status === 401 || error.status === 403 ? error.status : 422, body: { state: 'failed', error: 'Paso no completado. Revisa tarea, sesión y proyecto.' } };
       } finally { task.busy = false; }

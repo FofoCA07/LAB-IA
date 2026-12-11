@@ -1,9 +1,19 @@
-export const taskActions = Object.freeze({verify_context:'Verificar proyecto',measure_text:'Medir texto proporcionado',review_plan:'Resumir avance'});
+import { validTaskFilePath, validTaskReadResult, taskReadLimits } from '../shared/task-file-contract.js';
+export const taskActions = Object.freeze({verify_context:'Verificar proyecto',measure_text:'Medir texto proporcionado',review_plan:'Resumir avance',read_file:'Leer archivo autorizado',inspect_read_result:'Consultar resultado de lectura'});
 export const taskStates = Object.freeze({ready:'Lista',awaiting_approval:'Esperando aprobación',running:'Ejecutando',paused:'Pausada',pausing:'Pausando al finalizar comprobación',cancelling:'Cancelando al finalizar comprobación',cancelled:'Cancelada',failed:'Fallida',completed:'Finalizada'});
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const text = (value,max) => typeof value==='string' && value.length>0 && value.length<=max;
-export function explicitTaskPlan(objective, actions, sample) {
-  return {objective,steps:actions.map(action=>({action,params:action==='measure_text'?{text:sample,minLength:1}:{}}))};
+export function explicitTaskPlan(objective, actions, sample, parameters = []) {
+  return {objective,steps:actions.map((action,index)=>({action,params:action==='measure_text'?{text:sample,minLength:1}
+    :action==='read_file'?{path:parameters[index]?.path??'README.md'}
+      :action==='inspect_read_result'?{sourceStep:parameters[index]?.sourceStep??1}:{}}))};
+}
+export function taskApprovalDescription(task) {
+  const index=task.steps.findIndex(step=>step.state==='pending'),step=task.steps[index];
+  if(!step)throw Error('No hay paso pendiente');
+  const target=step.action==='read_file'?` Archivo: ${step.inputSummary.path}; solo lectura, máximo ${taskReadLimits.resultBytes} bytes devueltos.`
+    :step.action==='inspect_read_result'?` Resultado del paso ${step.inputSummary.sourceStep} de esta tarea.`:'';
+  return `Permitir una vez: ${step.label}.${target} Proyecto: ${task.project.name}. Tarea ${task.id}, paso ${index+1}, versión ${task.version}. No escribe. No ejecuta archivos ni comandos.`;
 }
 export function parseTaskList(data) {
   if (!data || data.volatile!==true || !Array.isArray(data.tasks) || data.tasks.length>64) throw Error('Invalid task list');
@@ -12,14 +22,23 @@ export function parseTaskList(data) {
       ||!text(task.project?.name,80)||typeof task.project.id!=='string'||!/^[a-f0-9]{64}$/.test(task.project.id)
       ||!Array.isArray(task.steps)||task.steps.length<1||task.steps.length>8||!Array.isArray(task.history)||task.history.length>128
       ||!(task.error===null||text(task.error,200))||!(task.approvalId===null||uuid(task.approvalId)))throw Error('Invalid task');
-    for(const step of task.steps) {
+    for(const [index,step] of task.steps.entries()) {
       if(!uuid(step?.id)||!Object.hasOwn(taskActions,step.action)||!text(step.label,100)
         ||!['pending','running','completed','failed','cancelled'].includes(step.state)||!Number.isSafeInteger(step.attempts)||step.attempts<0||step.attempts>3
         ||!(step.error===null||text(step.error,100))||!(step.result===null||(typeof step.result==='object'&&!Array.isArray(step.result)))
         ||(step.action==='measure_text'&&(!Number.isSafeInteger(step.inputSummary?.characters)||!Number.isSafeInteger(step.inputSummary?.minLength))))throw Error('Invalid step');
+      if(step.action==='read_file' && (!validTaskFilePath(step.inputSummary?.path)||step.inputSummary.permission!=='read_once'
+        ||step.inputSummary.maxFileBytes!==taskReadLimits.fileBytes||step.inputSummary.maxResultBytes!==taskReadLimits.resultBytes
+        ||(step.result!==null&&(!validTaskReadResult(step.result)||step.result.path!==step.inputSummary.path||step.state!=='completed'))))throw Error('Invalid read step');
+      if(step.action==='inspect_read_result' && (!Number.isSafeInteger(step.inputSummary?.sourceStep)||step.inputSummary.sourceStep<1
+        ||step.inputSummary.sourceStep>index||task.steps[step.inputSummary.sourceStep-1]?.action!=='read_file'))throw Error('Invalid result reference');
     }
     if(task.completedSteps!==task.steps.filter(step=>step.state==='completed').length)throw Error('Invalid progress');
-    if(!task.history.every(item=>item&&Number.isSafeInteger(item.version)&&Object.hasOwn(taskStates,item.state)&&text(item.event,100)&&typeof item.at==='string'&&Number.isFinite(Date.parse(item.at))))throw Error('Invalid history');
+    if(!task.history.every(item=>item&&Number.isSafeInteger(item.version)&&Object.hasOwn(taskStates,item.state)&&text(item.event,100)&&(item.stepId===undefined||(uuid(item.stepId)&&task.steps.some(step=>step.id===item.stepId)))&&typeof item.at==='string'&&Number.isFinite(Date.parse(item.at))))throw Error('Invalid history');
   }
   return data.tasks;
+}
+
+export function canRetryTask(task) {
+  return task.state==='failed' && task.steps.some(step=>step.state==='failed'&&step.attempts<3);
 }
