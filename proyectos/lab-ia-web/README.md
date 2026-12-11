@@ -334,3 +334,91 @@ LAB-WEB-03. No iniciar producción ni aplicar al original para probar esta fase.
 La capacidad siguiente sería una comprobación estática acotada y expresamente
 autorizada sobre la copia, sin ejecutar scripts ni código del proyecto.
 Meta A sigue pospuesta y NO-GO productivo.
+
+### LAB-AUTO-05: análisis sintáctico estático
+
+`analyze_syntax` recibe solo `{validationStep, language}`. La fuente debe ser un
+paso anterior y completado de `validate_proposal` de la misma tarea. No admite
+contenido, rutas, opciones del parser ni IDs de propuestas aportados por el
+cliente. Se vincula al ID/versión de esa validación, propuesta/versión, proyecto,
+archivo, hash propuesto y versión de ejecución de la tarea. Un plan permite
+hasta dos análisis, uno por validación fuente, dentro de los ocho pasos actuales.
+
+Leer, preparar propuesta, validar y analizar son cuatro permisos independientes.
+El permiso de análisis conserva sesión/CSRF/origen, expiración y comprobaciones
+de contexto, versión y cancelación. No permite aplicar cambios ni ejecutar código.
+Una propuesta rechazada invalida el permiso pendiente. Un resultado viejo de
+validación no evita la revalidación actual de identidad, permisos y SHA-256 del
+original; si cambió, se rechaza sin analizar.
+
+El temporal de LAB-AUTO-04 ya fue eliminado. El análisis crea otro directorio
+privado nuevo y reproduce/verifica de nuevo el único archivo autorizado. El
+validador entrega al analizador únicamente el texto leído de esa copia verificada,
+no una ruta ni un descriptor. Tras el análisis se comprueban nuevamente la copia,
+el original, la autorización y la limpieza. No se prolonga la copia anterior,
+no se reutilizan directorios ni se publica una ruta de acceso a temporales.
+Los límites, permisos y bloqueo por limpieza incierta de LAB-AUTO-04 se mantienen.
+
+Analizador habilitado: **Espree**, ya instalado como dependencia transitiva de
+ESLint (versión observada 11.2.0; cada resultado registra la versión real).
+Opciones fijas: ECMAScript 2024, módulo para `.js`/`.mjs`/`.jsx`; script con retorno
+global para `.cjs`. JSX requiere seleccionar `jsx` y un archivo `.jsx`; usa el
+soporte integrado de Espree/acorn-jsx. La extensión solo selecciona el dialecto
+compatible: el parser todavía debe analizar el contenido. No resuelve imports,
+no carga módulos mencionados en el texto y no lee configuración del workspace.
+No hay plugins, macros ni transformaciones configurables por el proyecto.
+
+TypeScript, Python, Java, texto y combinaciones lenguaje/extensión incompatibles
+son **UNSUPPORTED** en esta acción. Se observó también Babel parser instalado con
+soporte tipado para JSX/TypeScript, pero no se habilita un segundo adaptador ni
+se atribuye a Espree soporte TypeScript. No se instalaron dependencias. Antes de
+cualquier despliegue se debe acreditar disponibilidad de Espree y Node compatible;
+una instalación que omita dependencias de desarrollo podría no incluir Espree.
+Su ausencia se registra como ERROR y no inicia instalaciones automáticas.
+
+El parser síncrono se ejecuta en un worker con entrada de hasta 8 KiB, argumentos
+Node vacíos y entorno vacío. No se heredan preloads/configuraciones del proceso
+para el worker. Presupuesto de 2 s, incluyendo carga del parser; heap viejo de
+32 MiB, joven de 8 MiB y stack de 2 MiB. El límite existente de dos copias limita
+también a dos workers simultáneos desde Tareas. La salida estándar/error se
+consume sin registrar contenido y se limita a 4 KiB.
+
+Al vencer el plazo o invalidarse la autorización, se solicita terminación real
+del worker y se espera su evento de salida antes de resolver y limpiar. No se
+presenta un simple checkpoint como interrupción del parser. La cancelación se
+consulta cada 25 ms en el hilo principal sin sondear el workspace continuamente;
+el contexto completo se revalida en los checkpoints del validador. Los límites
+V8 acotan su heap/stack, no son un límite exacto de RSS ni aislamiento de procesos
+del mismo UID. La planificación del SO y llamadas al kernel no son tiempo real;
+no se promete cancelación instantánea. No es un sandbox para ejecutar código:
+el contenido solo se pasa como dato a `espree.parse`.
+
+Resultados explícitos:
+
+- `VALID`: el parser compatible aceptó el dialecto configurado; cero diagnósticos.
+- `INVALID`: el parser encontró un error de sintaxis; se muestra el primero.
+- `UNSUPPORTED`: no se ejecutó un parser compatible; no equivale a PASS.
+- `ERROR`: fallo interno, carga, protocolo, recursos o tiempo; no equivale a VALID.
+
+Los tres últimos estados dejan el paso/tarea fallidos y conservan el resultado
+para consultar. Solo ERROR admite reintento explícito con permiso y copia nuevos,
+hasta el máximo existente de tres intentos. INVALID y UNSUPPORTED requieren otro
+plan/contenido adecuado, no una repetición automática idéntica. Cancelación y
+contexto obsoleto usan los estados/errores conservadores existentes; no publican
+un resultado de sintaxis. Una limpieza incierta sigue bloqueando nuevas copias.
+
+Evidencia: lenguaje, parser/versión, hash analizado, propuesta y validación fuente,
+IDs/versiones, fecha, original revalidado y copia eliminada. Máximo un diagnóstico
+de mensaje fijo de hasta 160 caracteres, con línea/columna basadas en uno cuando
+estén disponibles o `null` si faltan. No se reproducen mensajes crudos del parser,
+fragmentos de código, rutas internas o stacks. La UI renderiza texto escapado,
+con etiquetas, foco, estado de carga y resultados responsive; no hay botón Aplicar.
+
+**Sintaxis válida no equivale a código funcional.** No acredita lógica, tipado,
+dependencias, seguridad del programa, rendimiento ni comportamiento en ejecución.
+No compila, ejecuta tests ni llama scripts/configuraciones del proyecto. Los
+registros siguen siendo volátiles y compartidos conforme al modelo existente;
+no hay SQLite nuevo, migraciones ni recuperación automática tras una caída.
+La capacidad siguiente sería incorporar verificaciones estáticas adicionales
+acotadas, con configuración propia y sin scripts del proyecto. Despliegue sigue
+NO-GO y requiere aceptación/plan separados; Meta A permanece pospuesta.

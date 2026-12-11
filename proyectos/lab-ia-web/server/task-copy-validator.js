@@ -26,14 +26,14 @@ export function taskCopyError(error) {
 // application store, shell, evaluator or script runner is available here.
 export function createTaskCopyValidator({ reader, diff = generateDeterministicDiff, io = filesystem }) {
   let active = 0; let cleanupUncertain = false;
-  return async function validate({ taskId, stepId, project, proposalStep, proposal, source, version, check }) {
+  return async function validate({ taskId, stepId, project, proposalStep, proposal, source, version, check, inspect = null }) {
     if (!reader?.verifySnapshot || !validTaskProposal(proposal) || proposal.state !== 'reviewable'
       || proposal.taskId !== taskId || proposal.projectId !== project.id || proposal.originalContent !== source?.content
       || proposal.path !== source?.path || source?.outcome !== 'complete') throw failure('COPY_INVALID');
     if (cleanupUncertain) throw failure('COPY_CLEANUP');
     if (active >= taskValidationLimits.concurrent) throw failure('COPY_BUSY');
     active++;
-    let directory, root, rootInfo, file, fileInfo, result, operationError;
+    let directory, root, rootInfo, file, fileInfo, result, operationError, inspection;
     const deadline = Date.now() + taskValidationLimits.timeoutMs;
     const checkpoint = async () => { await check(); if (Date.now() >= deadline) throw failure('COPY_FAILED'); };
     const rootMatches = info => info.isDirectory() && identity(info) === identity(rootInfo)
@@ -113,6 +113,10 @@ export function createTaskCopyValidator({ reader, diff = generateDeterministicDi
         proposedContent: verified.toString('utf8'), deadline });
       if (generated.path !== proposal.path || generated.patch !== proposal.patch
         || generated.changed !== (proposal.originalContent !== proposal.proposedContent)) throw failure('COPY_FAILED');
+      if (inspect !== null) {
+        if (typeof inspect !== 'function') throw failure('COPY_INVALID');
+        inspection = await inspect({ content: verified.toString('utf8'), path: proposal.path, deadline });
+      }
       await verifyOriginal(); await verifyFile(proposed); await checkpoint();
       result = { kind: 'proposal_validation', outcome: 'validated', taskId, stepId, projectId: project.id,
         proposalId: proposal.proposalId, proposalVersion: proposal.version, proposalStep, version, path: proposal.path,
@@ -126,6 +130,6 @@ export function createTaskCopyValidator({ reader, diff = generateDeterministicDi
     }
     if (operationError) throw operationError;
     await verifyOriginal(); await checkpoint();
-    return { ...result, validatedAt: new Date().toISOString() };
+    return { ...result, ...(inspect ? { inspection } : {}), validatedAt: new Date().toISOString() };
   };
 }

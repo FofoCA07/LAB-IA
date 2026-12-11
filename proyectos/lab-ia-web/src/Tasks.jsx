@@ -1,3 +1,4 @@
+import { syntaxLanguages } from '../shared/task-syntax-contract.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createLabApi } from './lab-api';
 import './Tasks.css';
@@ -63,7 +64,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   }
   return <main className="tasks-panel" aria-labelledby="tasks-title">
     <h1 id="tasks-title">Tareas supervisadas</h1>
-    <p>Planes explícitos, sin planificación IA. Verificaciones, lectura autorizada y propuestas revisables de texto del proyecto. No escribe en el proyecto. Las validaciones usan una copia temporal y no ejecutan código.</p>
+    <p>Planes explícitos, sin planificación IA. Verificaciones, lectura autorizada y propuestas revisables de texto del proyecto. No escribe en el proyecto. La validación y el análisis sintáctico usan copias temporales sin ejecutar código.</p>
     <p className="tasks-notice">Estado volátil: reiniciar el backend pierde tareas y aprobaciones. Los contenidos leídos también viven en memoria. No hay recuperación automática ni trabajos remotos.</p>
     <form onSubmit={event=>void create(event)} className="task-card">
       <label htmlFor="task-objective">Objetivo</label>
@@ -89,6 +90,18 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
             {steps.slice(0,index).map((value,i)=>value==='read_file'?<option key={i} value={i+1}>Paso {i+1}: {parameters[i]?.path??'README.md'}</option>:null)}
           </select>:<input id={`task-source-${index}`} type="number" min={1} max={Math.max(1,index)} value={parameters[index]?.sourceStep??1}
             disabled={busy||approving} onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,sourceStep:Number(e.target.value)}:value))} required />}
+        </>}
+        {action==='analyze_syntax'&&<>
+          <label htmlFor={`task-validation-source-${index}`}>Validación previa para analizar</label>
+          <select id={`task-validation-source-${index}`} value={parameters[index]?.validationStep??(steps.slice(0,index).indexOf('validate_proposal')+1)} disabled={busy||approving}
+            onChange={e=>setParameters(old=>old.map((v,i)=>i===index?{...v,validationStep:Number(e.target.value)}:v))}>
+            {steps.slice(0,index).map((v,i)=>v==='validate_proposal'?<option key={i} value={i+1}>Validación del paso {i+1}</option>:null)}
+          </select>
+          <label htmlFor={`task-language-${index}`}>Lenguaje del análisis</label>
+          <select id={`task-language-${index}`} value={parameters[index]?.language??'javascript'} disabled={busy||approving}
+            onChange={e=>setParameters(old=>old.map((v,i)=>i===index?{...v,language:e.target.value}:v))}>
+            {Object.entries(syntaxLanguages).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+          </select><p className="tasks-notice">Solo sintaxis ECMAScript 2024/JSX. Sin ejecución, tipado ni resolución de dependencias.</p>
         </>}
         {action==='validate_proposal'&&<>
           <label htmlFor={`task-proposal-source-${index}`}>Propuesta anterior que se validará</label>
@@ -134,9 +147,19 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
           <p className="tasks-notice">Guarda antes de solicitar aprobación. Cambiar la entrada actualiza la versión; no genera ni aplica el diff.</p>
         </div>}
         {step.action==='prepare_proposal'&&<details><summary>Contenido propuesto para autorización</summary><pre className="task-read-content" tabIndex={0}>{step.inputSummary.proposedContent||'(Contenido vacío)'}</pre></details>}
+        {step.action==='analyze_syntax'&&<p>Fuente: validación del paso {step.inputSummary.validationStep} · {syntaxLanguages[step.inputSummary.language]}. {step.result?'':'NO VERIFICADO; requiere autorización independiente.'}</p>}
+        {step.action==='analyze_syntax'&&approvingTask===task.id&&task.steps.find(item=>item.state==='pending')?.id===step.id&&<p role="status">Analizando sintaxis en copia temporal…</p>}
         {step.action==='validate_proposal'&&<p>Validación de la propuesta del paso {step.inputSummary.proposalStep}: {task.steps[step.inputSummary.proposalStep-1].result?.path??'Pendiente de preparar'}. {step.result?'':step.state==='failed'?'VALIDACIÓN FALLIDA.':'NO VERIFICADO; requiere autorización independiente.'}</p>}
         {step.action==='validate_proposal'&&approvingTask===task.id&&task.steps.find(item=>item.state==='pending')?.id===step.id&&<p role="status">Validando copia temporal…</p>}
-        {step.result&&step.action==='validate_proposal'?<section aria-label="Resultado de validación en copia">
+        {step.result&&step.action==='analyze_syntax'?<section aria-label="Resultado de análisis sintáctico">
+          <h3>Análisis sintáctico: {step.result.path}</h3>
+          <p role="status">{({VALID:'Sintaxis válida',INVALID:'Sintaxis inválida',UNSUPPORTED:'Lenguaje no soportado',ERROR:'Error del analizador'})[step.result.status]} · {step.result.status}</p>
+          <p>{syntaxLanguages[step.result.language]} · Analizador: {step.result.parser??'No disponible'} {step.result.parserVersion??''}</p>
+          <p>Diagnósticos: {step.result.diagnostics.length}. SHA-256: <code title={step.result.contentHash}>{step.result.contentHash.slice(0,16)}…</code></p>
+          <ul>{step.result.diagnostics.map((d,i)=><li key={i}>{d.line!==null?`Línea ${d.line}`:'Línea no disponible'}{d.column!==null?`, columna ${d.column}`:''}: {d.message}</li>)}</ul>
+          <p>Propuesta <code>{step.result.proposalId}</code> · Validación del paso {step.result.validationStep} · {step.result.analyzedAt}</p>
+          <p className="tasks-notice">Sintaxis válida no equivale a código funcional. No se ejecutó el contenido. Copia eliminada; original sin cambios en la verificación.</p>
+        </section>:step.result&&step.action==='validate_proposal'?<section aria-label="Resultado de validación en copia">
           <h3>Validado en copia temporal: {step.result.path}</h3>
           <p role="status">Validación exitosa · Original sin cambios · Copia eliminada</p>
           <p className="tasks-notice">No significa probado funcionalmente. No se compiló ni ejecutó el código.</p>
@@ -164,7 +187,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
         {step.error&&<p>{step.error}</p>}
       </li>)}</ol>
       <div className="task-controls">
-        {task.state==='ready'&&<button disabled={busy||approving||task.steps.some(step=>step.action==='prepare_proposal'&&proposalInputs[step.id]!==undefined&&proposalInputs[step.id]!==step.inputSummary.proposedContent)} onClick={()=>void control(task,'request_step')}>{task.steps.find(step=>step.state==='pending')?.action==='validate_proposal'?'Validar en copia: solicitar autorización':'Solicitar aprobación del siguiente paso'}</button>}
+        {task.state==='ready'&&<button disabled={busy||approving||task.steps.some(step=>step.action==='prepare_proposal'&&proposalInputs[step.id]!==undefined&&proposalInputs[step.id]!==step.inputSummary.proposedContent)} onClick={()=>void control(task,'request_step')}>{task.steps.find(step=>step.state==='pending')?.action==='validate_proposal'?'Validar en copia: solicitar autorización':task.steps.find(step=>step.state==='pending')?.action==='analyze_syntax'?'Analizar sintaxis: solicitar autorización':'Solicitar aprobación del siguiente paso'}</button>}
         {task.state==='awaiting_approval'&&<button disabled={busy||approving} onClick={()=>void approve(task)}>Permitir siguiente paso una vez</button>}
         {['ready','awaiting_approval','running'].includes(task.state)&&<button disabled={busy} onClick={()=>void control(task,'pause')}>Pausar</button>}
         {task.state==='paused'&&<button disabled={busy||approving} onClick={()=>void control(task,'resume')}>Reanudar sin ejecutar</button>}

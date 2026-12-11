@@ -1,12 +1,14 @@
+import { createSyntaxAnalyzer } from './task-syntax.js';
+import { syntaxLanguages, syntaxLimits, validSyntaxReport } from '../shared/task-syntax-contract.js';
 import { createTaskCopyValidator, taskCopyError } from './task-copy-validator.js';
-import { taskValidationLimits } from '../shared/task-validation-contract.js';
+import { taskValidationLimits, validTaskValidation } from '../shared/task-validation-contract.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { createTaskProposalBuilder, taskProposalError } from './task-proposal.js';
 import { validProposedContent, taskProposalLimits } from '../shared/task-proposal-contract.js';
 import { validTaskFilePath, taskReadLimits, validTaskReadResult } from '../shared/task-file-contract.js';
 import { taskReadError } from './task-file-reader.js';
 
-const labels = { verify_context: 'Verificar contexto del proyecto', measure_text: 'Medir texto suministrado', review_plan: 'Resumir avance del plan', read_file: 'Leer archivo autorizado', inspect_read_result: 'Consultar resultado de lectura', prepare_proposal: 'Preparar propuesta no aplicable', validate_proposal: 'Validar en copia temporal' };
+const labels = { verify_context: 'Verificar contexto del proyecto', measure_text: 'Medir texto suministrado', review_plan: 'Resumir avance del plan', read_file: 'Leer archivo autorizado', inspect_read_result: 'Consultar resultado de lectura', prepare_proposal: 'Preparar propuesta no aplicable', validate_proposal: 'Validar en copia temporal', analyze_syntax: 'Analizar sintaxis' };
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max
@@ -26,6 +28,12 @@ export function validateTaskPlan(input) {
         || step.params.minLength < 0 || step.params.minLength > 2000) throw reject(400);
     } else if (step.action === 'read_file') {
       if (!exact(step.params, ['path']) || !validTaskFilePath(step.params.path)) throw reject(400);
+    } else if (step.action === 'analyze_syntax') {
+      if (!exact(step.params, ['validationStep','language']) || !Number.isSafeInteger(step.params.validationStep)
+        || step.params.validationStep < 1 || step.params.validationStep > index
+        || typeof step.params.language !== 'string' || !Object.hasOwn(syntaxLanguages,step.params.language)
+        || input.steps[step.params.validationStep - 1]?.action !== 'validate_proposal'
+        || input.steps.slice(0,index).some(item=>item.action==='analyze_syntax'&&item.params?.validationStep===step.params.validationStep)) throw reject(400);
     } else if (step.action === 'validate_proposal') {
       if (!exact(step.params, ['proposalStep']) || !Number.isSafeInteger(step.params.proposalStep)
         || step.params.proposalStep < 1 || step.params.proposalStep > index
@@ -41,16 +49,18 @@ export function validateTaskPlan(input) {
   });
   if (steps.filter(step => step.action === 'prepare_proposal').length > taskProposalLimits.perTask) throw reject(400);
   if (steps.filter(step => step.action === 'validate_proposal').length > taskValidationLimits.perTask) throw reject(400);
+  if (steps.filter(step=>step.action==='analyze_syntax').length > syntaxLimits.perTask) throw reject(400);
   return { objective: input.objective.trim(), steps };
 }
 
 // Volatile, bounded records. File I/O is delegated only to the closed, approved reader; no scheduler or commands.
-export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 32, approvalTtl = 300_000, fileReader = null, proposalDiff, validationIo, validationDiff }) {
+export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 32, approvalTtl = 300_000, fileReader = null, proposalDiff, validationIo, validationDiff, syntaxWorkerFactory }) {
   if (typeof getActiveProject !== 'function' || !Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 64
     || !Number.isSafeInteger(approvalTtl) || approvalTtl < 1 || approvalTtl > 600_000) throw new Error('Configuración de tareas inválida.');
   const tasks = new Map(), approvals = new Map();
   const prepareProposal = createTaskProposalBuilder({ reader: fileReader, diff: proposalDiff });
   const validateCopy = createTaskCopyValidator({ reader: fileReader, io: validationIo, diff: validationDiff });
+  const analyzeSyntax = createSyntaxAnalyzer({ makeWorker: syntaxWorkerFactory });
   const timestamp = () => new Date(now()).toISOString();
   function transition(task, state, event, step = null) {
     task.state = state; task.version++; task.updatedAt = timestamp();
@@ -74,7 +84,7 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
       steps: task.steps.map(({ id, action, params, state, result, error, errorCode, attempts }) => ({ id, action, label: labels[action], state, result, error, errorCode, attempts,
         inputSummary: action === 'measure_text' ? { characters: params.text.length, minLength: params.minLength }
           : action === 'read_file' ? { path: params.path, permission: 'read_once', maxFileBytes: taskReadLimits.fileBytes, maxResultBytes: taskReadLimits.resultBytes }
-            : action === 'validate_proposal' ? { proposalStep: params.proposalStep } : action === 'prepare_proposal' ? { sourceStep: params.sourceStep, proposedContent: params.proposedContent } : action === 'inspect_read_result' ? { sourceStep: params.sourceStep } : {} })) });
+            : action === 'analyze_syntax' ? { ...params } : action === 'validate_proposal' ? { proposalStep: params.proposalStep } : action === 'prepare_proposal' ? { sourceStep: params.sourceStep, proposedContent: params.proposedContent } : action === 'inspect_read_result' ? { sourceStep: params.sourceStep } : {} })) });
   }
   async function checkProject(project, authorize) {
     authorize();
@@ -133,8 +143,8 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
       if (command === 'resume' && task.state === 'paused' && !task.busy) { task.error = null; transition(task, 'ready', 'resumed'); return view(task); }
       if (command === 'retry' && task.state === 'failed' && !task.busy) {
         const step = task.steps.find(step => step.state === 'failed');
-        if (!step || step.attempts >= 3 || step.errorCode === 'COPY_CLEANUP') throw reject();
-        step.state = 'pending'; step.error = null; step.errorCode = null; task.error = null;
+        if (!step || step.attempts >= 3 || ['COPY_CLEANUP','SYNTAX_INVALID','SYNTAX_UNSUPPORTED'].includes(step.errorCode)) throw reject();
+        step.state = 'pending'; step.result = null; step.error = null; step.errorCode = null; task.error = null;
         transition(task, 'ready', 'retry_requested'); return view(task);
       }
       if (command !== 'request_step' || task.state !== 'ready' || task.busy) throw reject();
@@ -159,6 +169,15 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
           if (!proposal || proposal.kind !== 'task_proposal' || proposal.state !== 'reviewable') throw reject();
           binding = { proposalId: proposal.proposalId, proposalVersion: proposal.version,
             originalHash: proposal.originalHash, proposedHash: createHash('sha256').update(proposal.proposedContent).digest('hex') };
+        }
+        if (step.action === 'analyze_syntax') {
+          const validationStep = task.steps[step.params.validationStep - 1], validation = validationStep.result;
+          if (validationStep.state !== 'completed' || !validTaskValidation(validation)) throw reject();
+          const proposal = task.steps[validation.proposalStep - 1].result;
+          if (!proposal || proposal.state !== 'reviewable' || proposal.proposalId !== validation.proposalId
+            || proposal.version !== validation.proposalVersion || createHash('sha256').update(proposal.proposedContent).digest('hex') !== validation.resultHash) throw reject();
+          binding = { proposalId: proposal.proposalId, proposalVersion: proposal.version,
+            validationId: validationStep.id, validationVersion: validation.version, contentHash: validation.resultHash, language: step.params.language };
         }
         // Bound receipts as well as tasks; approval IDs are never recycled.
         if (approvals.size >= 512) throw reject(503);
@@ -190,7 +209,7 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
         return { actionId: approval.actionId, taskId: task.id, stepId: step.id, version: approval.version,
           action: step.action, agentId: 'folab-supervised', agentName: 'FOLAB supervisado', type: 'task_step',
           projectName: task.project.name, reason: `Tarea ${task.id}, paso ${task.steps.indexOf(step) + 1}: ${labels[step.action]}.${step.action === 'read_file' ? ` Archivo: ${step.params.path}. Solo lectura.` : ['inspect_read_result', 'prepare_proposal'].includes(step.action) ? ` Resultado del paso ${step.params.sourceStep}.` : ''} Versión ${approval.version}.`,
-          resources: [labels[step.action], ...(step.action === 'validate_proposal' ? [`Propuesta: ${approval.binding.proposalId}; versión ${approval.binding.proposalVersion}; archivo ${task.steps[step.params.proposalStep - 1].result.path}; original SHA-256 ${approval.binding.originalHash}; resultado SHA-256 ${approval.binding.proposedHash}; solo una copia temporal, sin ejecución ni aplicación al original.`] : []), ...(step.action === 'prepare_proposal' ? [`Archivo: ${task.steps[step.params.sourceStep - 1].params.path}; propuesta SHA-256: ${createHash('sha256').update(step.params.proposedContent).digest('hex')}; solo preparar, NO APLICABLE.`] : []), ...(step.action === 'measure_text' ? [`Texto suministrado: ${step.params.text.length} caracteres; mínimo ${step.params.minLength}.`] : []), ...(step.action === 'read_file' ? [`Archivo: ${step.params.path}; READ una vez; máximo ${taskReadLimits.fileBytes} bytes de archivo, ${taskReadLimits.resultBytes} bytes devueltos.`] : []), ...( ['inspect_read_result', 'prepare_proposal'].includes(step.action) ? [`Resultado previo del paso ${step.params.sourceStep} de esta misma tarea. Preparar un diff no autoriza aplicar cambios.`] : [])],
+          resources: [labels[step.action], ...(step.action === 'analyze_syntax' ? [`Propuesta ${approval.binding.proposalId}, versión ${approval.binding.proposalVersion}; validación fuente ${approval.binding.validationId}, versión ${approval.binding.validationVersion}; archivo ${task.steps[step.params.validationStep - 1].result.path}; SHA-256 ${approval.binding.contentHash}; lenguaje ${approval.binding.language}; solo sintaxis, sin ejecución ni aplicación.`] : []), ...(step.action === 'validate_proposal' ? [`Propuesta: ${approval.binding.proposalId}; versión ${approval.binding.proposalVersion}; archivo ${task.steps[step.params.proposalStep - 1].result.path}; original SHA-256 ${approval.binding.originalHash}; resultado SHA-256 ${approval.binding.proposedHash}; solo una copia temporal, sin ejecución ni aplicación al original.`] : []), ...(step.action === 'prepare_proposal' ? [`Archivo: ${task.steps[step.params.sourceStep - 1].params.path}; propuesta SHA-256: ${createHash('sha256').update(step.params.proposedContent).digest('hex')}; solo preparar, NO APLICABLE.`] : []), ...(step.action === 'measure_text' ? [`Texto suministrado: ${step.params.text.length} caracteres; mínimo ${step.params.minLength}.`] : []), ...(step.action === 'read_file' ? [`Archivo: ${step.params.path}; READ una vez; máximo ${taskReadLimits.fileBytes} bytes de archivo, ${taskReadLimits.resultBytes} bytes devueltos.`] : []), ...( ['inspect_read_result', 'prepare_proposal'].includes(step.action) ? [`Resultado previo del paso ${step.params.sourceStep} de esta misma tarea. Preparar un diff no autoriza aplicar cambios.`] : [])],
           state: approval.state, createdAt: approval.createdAt, expiresAt: new Date(approval.until).toISOString() };
       }) };
     },
@@ -234,6 +253,24 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
             || createHash('sha256').update(proposal.proposedContent).digest('hex') !== approval.binding.proposedHash) throw reject();
           result = await validateCopy({ taskId: task.id, stepId: step.id, project: task.project,
             proposalStep: step.params.proposalStep, proposal, source: task.steps[proposal.sourceStep - 1].result, version, check });
+        } else if (step.action === 'analyze_syntax') {
+          const validationStep = task.steps[step.params.validationStep - 1], validation = validationStep.result;
+          if (validationStep.state !== 'completed' || !validTaskValidation(validation) || !approval.binding
+            || approval.binding.validationId !== validationStep.id || approval.binding.validationVersion !== validation.version
+            || approval.binding.contentHash !== validation.resultHash || approval.binding.language !== step.params.language) throw reject();
+          const proposal = task.steps[validation.proposalStep - 1].result;
+          if (!proposal || proposal.proposalId !== approval.binding.proposalId || proposal.version !== approval.binding.proposalVersion
+            || proposal.projectId !== task.project.id || proposal.originalHash !== validation.originalHash
+            || createHash('sha256').update(proposal.proposedContent).digest('hex') !== validation.resultHash) throw reject();
+          const copy = await validateCopy({ taskId: task.id, stepId: step.id, project: task.project,
+            proposalStep: validation.proposalStep, proposal, source: task.steps[proposal.sourceStep - 1].result, version, check,
+            inspect: ({content,path,deadline})=>analyzeSyntax({content,path,language:step.params.language,deadline,check:guardStep}) });
+          if (!validSyntaxReport(copy.inspection) || copy.resultHash !== validation.resultHash) throw reject();
+          result = { ...copy.inspection, kind:'syntax_analysis',taskId:task.id,stepId:step.id,projectId:task.project.id,
+            proposalId:proposal.proposalId,proposalVersion:proposal.version,validationStep:step.params.validationStep,
+            validationStepId:validationStep.id,validationVersion:validation.version,version,path:proposal.path,
+            contentHash:copy.resultHash,copyCleaned:true,originalUnchanged:true,functionalTests:false,
+            validity:'verified_at_analysis',analyzedAt:timestamp() };
         } else if (step.action === 'inspect_read_result') {
           const source = task.steps[step.params.sourceStep - 1];
           if (source.state !== 'completed' || !validTaskReadResult(source.result)) throw reject();
@@ -241,12 +278,18 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
             returnedBytes: source.result.returnedBytes, characters: source.result.content.length, lines: source.result.content.split('\n').length };
         } else result = { totalSteps: task.steps.length, previouslyCompleted: task.steps.filter(step => step.state === 'completed').length };
         await check();
+        if (step.action === 'analyze_syntax' && result.status !== 'VALID') {
+          step.result=result; step.state='failed'; step.error=result.diagnostics[0].message;
+          step.errorCode=`SYNTAX_${result.status}`; task.error=step.error; approval.state=result.status==='ERROR'?'failed':'completed';
+          transition(task,'failed',`syntax_${result.status.toLowerCase()}`,step);
+          return { status:result.status==='ERROR'?422:200,body:{state:result.status==='ERROR'?'failed':'completed',taskId:task.id,stepId:step.id} };
+        }
         step.result = result; step.state = 'completed'; approval.state = 'completed';
         transition(task, task.steps.every(step => step.state === 'completed') ? 'completed' : 'ready', 'step_completed', step);
         return { status: 200, body: { state: 'completed', taskId: task.id, stepId: step.id } };
       } catch (error) {
         approval.state = 'failed'; step.result = null;
-        if (step.action === 'validate_proposal' && taskCopyError(error).code === 'COPY_CLEANUP') {
+        if (['validate_proposal','analyze_syntax'].includes(step.action) && taskCopyError(error).code === 'COPY_CLEANUP') {
           const info = taskCopyError(error); step.state = 'failed'; step.error = info.message; step.errorCode = info.code; task.error = info.message;
           transition(task, 'failed', 'copy_cleanup_failed', step);
         } else if (['pausing', 'cancelling'].includes(task.state)) {
@@ -254,7 +297,7 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
           transition(task, task.state === 'pausing' ? 'paused' : 'cancelled', 'step_stopped_safely', step);
         } else {
           step.state = 'failed';
-          if (['read_file', 'prepare_proposal', 'validate_proposal'].includes(step.action)) {
+          if (['read_file', 'prepare_proposal', 'validate_proposal','analyze_syntax'].includes(step.action)) {
             const info = step.action === 'read_file' ? taskReadError(error) : step.action === 'prepare_proposal' ? taskProposalError(error) : taskCopyError(error); step.error = info.message; step.errorCode = info.code; task.error = info.message;
           } else { step.error = 'STEP_NOT_VERIFIED'; task.error = 'No se pudo verificar el paso, la sesión o el contexto.'; }
           transition(task, 'failed', 'step_failed', step);
