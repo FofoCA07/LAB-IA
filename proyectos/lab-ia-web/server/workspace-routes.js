@@ -16,7 +16,7 @@ function validActivationPath(path) {
 // All external work is injected so tests never launch Docker/OpenCode or a workspace.
 export function createPrivateWorkspaceRoutes({ securityStore, json, readRecentWorkspaces, stat,
   inspectOpenCode, getOpenCodeStatus, queryOpenCode, workspaceSummaryConfig,
-  inspectWorkspaceSnapshot, runWorkspaceSummary, runLabOpen, acquireActivationLock }) {
+  inspectWorkspaceSnapshot, runWorkspaceSummary, runLabOpen, acquireActivationLock, projects = null }) {
   const guard = createSessionGuard(securityStore);
   let activationInProgress = false;
   let summaryInProgress = false;
@@ -66,8 +66,12 @@ export function createPrivateWorkspaceRoutes({ securityStore, json, readRecentWo
       return;
     }
     try {
-      json(response, 200, await inspectOpenCode());
-    } catch {
+      const status = await inspectOpenCode();
+      const result = projects ? { ...status, projectContext: await projects.activeContext(status) } : status;
+      guard(request);
+      json(response, 200, result);
+    } catch (error) {
+      if (error instanceof AuthRequestError) throw error;
       json(response, 500, { error: 'No se pudo consultar Docker para determinar el workspace activo.' });
     }
   }

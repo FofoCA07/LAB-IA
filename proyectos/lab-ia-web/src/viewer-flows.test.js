@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { normalizeProjectContext, projectContextLabel } from './project-context.js';
 import { createDraftNavigation } from './draft-navigation.js';
 const source = readFileSync(new URL('./Viewer.jsx', import.meta.url), 'utf8');
 function extract(start, end) {
@@ -13,29 +14,30 @@ function extract(start, end) {
 function compile(code, scope) {
   return new Function(...Object.keys(scope), `return (${code});`)(...Object.values(scope));
 }
-const record = { id: 22, titulo: 'Sintético', agente_id: 'profesor', modelo: 'qwen3:8b', workspace: '/workspace', creada_en: '2026-12-10T12:00:00Z', actualizada_en: '2026-12-10T12:00:00Z' };
+const project = { state: 'known', id: 'a'.repeat(64), name: 'Sintético', activeId: 'a'.repeat(64), activeName: 'Sintético', canContinue: true };
+const record = { id: 22, projectContext: project, titulo: 'Sintético', agente_id: 'profesor', modelo: 'qwen3:8b', workspace: '/workspace', creada_en: '2026-12-10T12:00:00Z', actualizada_en: '2026-12-10T12:00:00Z' };
 const payload = { conversation: record, messages: [{ id: 1, conversacion_id: 22, rol: 'user', contenido: 'histórico sintético', creado_en: record.creada_en }] };
 const ok = data => ({ ok: true, json: async () => data });
 const settle = () => new Promise(resolve => queueMicrotask(resolve));
 function fixture(overrides = {}) {
-  const state = { draft: '  borrador completo\n', messages: [], conversationId: 11, activeAgentId: 'reviewer', section: 'Historial' };
+  const state = { history: [record], draft: '  borrador completo\n', messages: [], conversationId: 11, activeAgentId: 'reviewer', section: 'Historial' };
   const calls = [];
   const scope = {
     requestInProgress: { current: false }, openingRequest: { current: null },
     readStatusRequest: { current: null }, displayedReadTurn: { current: null },
     activationPending: { current: false }, applyPending: { current: false },
-    navigation: createDraftNavigation(), pendingRead: null, agentReady: true,
-    workspaceUncertain: false, activeAgentId: 'reviewer', draft: state.draft,
+    normalizeProjectContext, projectContextLabel, currentProject: project, activeWorkspaceLoading: false, navigation: createDraftNavigation(), pendingRead: null, agentReady: true,
+    history: [record], workspaceUncertain: false, activeAgentId: 'reviewer', draft: state.draft,
     messages: [], conversationId: 11, workspacesLoading: false, workspacesError: '',
     selectedWorkspace: '/synthetic-b', workspaces: [{ path: '/synthetic-b', exists: true }],
     api: {
       privateGet: async path => { calls.push(path); return ok(path.includes('/agents/') ? { id: 'profesor', content: 'instrucciones sintéticas' } : payload); },
-      privatePost: async path => { calls.push(path); return ok(path.endsWith('/respond') ? { state: 'completed', turnId: 'synthetic-turn', message: { role: 'assistant', content: 'respuesta sintética' } } : { id: 11 }); },
+      privatePost: async path => { calls.push(path); return ok(path.endsWith('/respond') ? { state: 'completed', turnId: 'synthetic-turn', message: { role: 'assistant', content: 'respuesta sintética' } } : { id: 11, projectContext: project }); },
     },
     onSelectSection: section => { state.section = section; },
     loadActiveWorkspace: async () => ({ active: true, running: true, workspace: '/synthetic-b' }),
   };
-  for (const name of ['OpeningId','OpenError','ReadStatusLoading','PendingRead','ReadStatusError','ConversationId','ActiveAgentId','LoadedAgent','AgentLoading','AgentError','Messages','Draft','Error','IsLoading','WorkspaceActivating','ActivationError','WorkspaceUncertain','ActiveWorkspace','Infrastructure']) {
+  for (const name of ['OpeningId','OpenError','ReadStatusLoading','PendingRead','ReadStatusError','History','ContextNotice','ConversationId','ConversationProjectContext','ActiveAgentId','LoadedAgent','AgentLoading','AgentError','Messages','Draft','Error','IsLoading','WorkspaceActivating','ActivationError','WorkspaceUncertain','ActiveWorkspace','Infrastructure']) {
     const key = name[0].toLowerCase() + name.slice(1);
     scope['set' + name] = value => { state[key] = typeof value === 'function' ? value(state[key]) : value; };
   }
@@ -53,6 +55,9 @@ function fixture(overrides = {}) {
     send: compile(extract('async function sendMessage(', 'function handleMessageKeyDown('), scope),
     activate: compile(extract('async function activateSelectedWorkspace(', 'async function generateChangeProposal('), scope),
   };
+  scope.openConversation = handlers.open;
+  scope.requestNavigation = compile(extract('function requestNavigation(', 'function requestConversation('), scope);
+  handlers.requestConversation = compile(extract('function requestConversation(', 'const cancelNavigation ='), scope);
   return { scope, state, calls, ...handlers };
 }
 
@@ -114,7 +119,7 @@ test('regresión: texto nuevo escrito durante el guardado sobrevive', async () =
   const f = fixture();
   f.scope.api.privatePost = async path => {
     if (path.endsWith('/messages')) f.state.draft = 'nuevo borrador privado sintético';
-    return ok(path.endsWith('/respond') ? { state: 'completed', turnId: 't', message: { role: 'assistant', content: 'ok' } } : { id: 11 });
+    return ok(path.endsWith('/respond') ? { state: 'completed', turnId: 't', message: { role: 'assistant', content: 'ok' } } : { id: 11, projectContext: project });
   };
   await f.send(); assert.equal(f.state.draft, 'nuevo borrador privado sintético');
 });
@@ -194,4 +199,43 @@ test('efecto real del diálogo con DOM simulado: foco inicial en cancelar y reto
   runEffect()(); assert.deepEqual(calls, ['modal', 'cancel-focus', 'close', 'previous-focus']);
   calls.length = 0; scope.open = false;
   assert.equal(runEffect(), undefined); assert.deepEqual(calls, []);
+});
+
+
+test('contexto legacy: una sola confirmación integra aviso y borrador; cancelar no abre', () => {
+  const f = fixture({ history: [{ ...record, projectContext: undefined }] });
+  f.requestConversation(22);
+  assert.equal(f.scope.navigation.getSnapshot().phase, 'confirming');
+  assert(f.state.contextNotice.includes('solo lectura'));
+  f.scope.navigation.cancel();
+  assert.equal(f.state.draft, '  borrador completo\n'); assert.deepEqual(f.calls, []);
+});
+test('consulta legacy aceptada sigue legible y no activa ningún workspace', async () => {
+  const f = fixture();
+  f.scope.api.privateGet = async path => ok(path.includes('/agents/') ? { id:'profesor', content:'instrucciones sintéticas' } : { ...payload, conversation:{...record,projectContext:undefined} });
+  await f.open(22, () => true, true);
+  assert.equal(f.state.conversationId,22); assert.equal(f.state.conversationProjectContext.canContinue,false);
+  assert.equal(f.state.draft,''); assert.equal(f.state.section,'Chat');
+});
+test('cambio de contexto durante apertura conserva borrador y exige revisar el aviso', async () => {
+  const f=fixture();
+  f.scope.api.privateGet = async () => ok({ ...payload, conversation:{...record,projectContext:undefined} });
+  await f.open(22,()=>true);
+  assert.equal(f.state.conversationId,11);assert.equal(f.state.draft,'  borrador completo\n');
+  assert(f.state.openError.includes('contexto'));assert.equal(f.state.history[0].projectContext.canContinue,false);
+});
+test('legacy/diferente/indisponible no envía ni solicita inferencia desde la UI',async()=>{
+  for(const state of ['legacy','different','unknown','unavailable']) {
+    const f=fixture({currentProject:{...project,state,canContinue:false}});
+    await f.send();assert.deepEqual(f.calls,[]);assert.equal(f.state.draft,'  borrador completo\n');
+  }
+});
+test('contexto desconocido al crear conserva texto y no añade mensajes',async()=>{
+  const f=fixture({conversationId:null});let calls=0;
+  f.scope.api.privatePost=async()=>{calls++;return ok({id:99,projectContext:{...project,state:'unknown',canContinue:false}});};
+  await f.send();assert.equal(calls,1);assert.equal(f.state.conversationId,99);assert.equal(f.state.draft,'  borrador completo\n');
+});
+test('rechazo 409 de contexto conserva borrador aunque la UI tenía metadata antigua',async()=>{
+  const f=fixture();f.scope.api.privatePost=async()=>({ok:false,status:409,json:async()=>({code:'PROJECT_CONTEXT'})});
+  await f.send();assert.equal(f.state.draft,'  borrador completo\n');assert.equal(f.state.conversationProjectContext,null);
 });

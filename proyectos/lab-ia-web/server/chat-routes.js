@@ -4,10 +4,13 @@ export const chatBodyLimits = Object.freeze({ conversation: 16 * 1024, message: 
 
 // This factory owns the complete HTTP boundary, with the same store as auth.
 export function createPrivateChatRoutes({ store, database, chat, addUserMessage, json,
-  checkAgents, listAgents, loadAgent }) {
+  checkAgents, listAgents, loadAgent, projects = null }) {
   const guard = createSessionGuard(store);
+  const present = async rows => projects ? projects.list(rows) : rows.map(row => ({ ...row, workspace: '/workspace',
+    projectContext: { state: 'legacy', id: null, name: null, activeId: null, activeName: null, canContinue: false } }));
   const validId = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   async function conversations(request, response, path, body) {
+    const publicRows = async rows => { const result = await present(rows); guard(request); return result; };
     const isList = path === '/api/conversations';
     const match = /^\/api\/conversations\/([^/]+)(\/messages)?$/.exec(path);
     if (!isList && !match) {
@@ -31,10 +34,10 @@ export function createPrivateChatRoutes({ store, database, chat, addUserMessage,
 
     try {
       if (isList && request.method === 'GET') {
-        json(response, 200, database.prepare(`
+        json(response, 200, await publicRows(database.prepare(`
           SELECT id, titulo, agente_id, modelo, workspace, creada_en, actualizada_en
           FROM conversaciones ORDER BY actualizada_en DESC
-        `).all());
+        `).all()));
         return;
       }
 
@@ -51,7 +54,7 @@ export function createPrivateChatRoutes({ store, database, chat, addUserMessage,
           SELECT id, conversacion_id, rol, contenido, creado_en
           FROM mensajes WHERE conversacion_id = ? ORDER BY id ASC
         `).all(id);
-        json(response, 200, { conversation, messages });
+        json(response, 200, { conversation: (await publicRows([conversation]))[0], messages });
         return;
       }
 
@@ -67,18 +70,27 @@ export function createPrivateChatRoutes({ store, database, chat, addUserMessage,
           json(response, 400, { error: 'Datos de conversación no válidos.' });
           return;
         }
+        const project = projects ? await projects.capture() : null;
+        guard(request);
         const timestamp = new Date().toISOString();
-        const created = database.prepare(`
-          INSERT INTO conversaciones (titulo, agente_id, modelo, workspace, creada_en, actualizada_en)
-          VALUES (?, ?, ?, ?, ?, ?)
-          RETURNING id, titulo, agente_id, modelo, workspace, creada_en, actualizada_en
-        `).get(...fields.map((field) => body[field].trim()), timestamp, timestamp);
-        json(response, 201, created);
+        database.exec('BEGIN');
+        let created;
+        try {
+          created = database.prepare(`
+            INSERT INTO conversaciones (titulo, agente_id, modelo, workspace, creada_en, actualizada_en)
+            VALUES (?, ?, ?, ?, ?, ?)
+            RETURNING id, titulo, agente_id, modelo, workspace, creada_en, actualizada_en
+          `).get(body.titulo.trim(), body.agente_id.trim(), body.modelo.trim(), '/workspace', timestamp, timestamp);
+          projects?.attach(created.id, project);
+          database.exec('COMMIT');
+        } catch (error) { database.exec('ROLLBACK'); throw error; }
+        json(response, 201, (await publicRows([created]))[0]);
         return;
       }
 
       addUserMessage(body, response, id);
-    } catch {
+    } catch (error) {
+      if (error instanceof AuthRequestError) throw error;
       if (!response.headersSent) {
         json(response, 500, { error: 'No se pudo procesar la conversación.' });
       }
@@ -149,6 +161,15 @@ export function createPrivateChatRoutes({ store, database, chat, addUserMessage,
           ? chatBodyLimits.conversation : chatBodyLimits.message;
         body = await readBoundedJson(request, { maxBytes });
         guard(request); // Expiry/revocation can happen while the body is streaming.
+      }
+      if (projects && request.method === 'POST' && (respond || /^\/api\/conversations\/[^/]+\/messages$/.test(path))) {
+        const rawId = path.split('/')[3];
+        if (/^[1-9][0-9]*$/.test(rawId) && Number.isSafeInteger(Number(rawId))
+          && database.prepare('SELECT id FROM conversaciones WHERE id = ?').get(Number(rawId))) {
+          try { await projects.requireMatching(Number(rawId)); }
+          catch { json(response, 409, { code: 'PROJECT_CONTEXT', error: 'El proyecto de la conversación no coincide o no está verificado. Consulta el historial o inicia otra conversación.' }); return true; }
+          guard(request);
+        }
       }
       if (turn) chat.getTurn(request, response, turn[1], turn[2]);
       else if (respond) await chat.respond(request, response, respond[1], body);

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { projectContextLabel } from './project-context.js';
 import { DEFAULT_HISTORY_FILTERS, filterConversationHistory, getHistoryAgentIds,
   parseHistoryTimestamp, sortConversationHistory } from './history-filters.js';
 
@@ -101,6 +102,7 @@ export default function HistoryPanel({ history, loading, error, openError, openi
               return (
                 <li className="section-card" key={conversation.id}>
                   <h2>{conversation.titulo || 'Sin título'}</h2>
+                  <p className="conversation-project">{projectContextLabel(conversation.projectContext)}</p>
                   <p>{conversation.agente_id ? formatAgent(conversation.agente_id) : 'Agente no disponible'} · {' '}
                     {updated === null ? 'Fecha no disponible' : (
                       <time dateTime={conversation.actualizada_en}>{new Date(updated).toLocaleString()}</time>

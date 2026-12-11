@@ -6,13 +6,15 @@ import { planChatRead, validateReadPlan } from './chat-read-planner.js';
 
 // The shared workspace lock blocks LAB-IA activation during planning/publication.
 // Catalog construction opens/stat-checks regular files; it never reads their bytes.
-export function createChatReadPermission({ actionStore, locks, getWorkspaceStatus,
+export function createChatReadPermission({ actionStore, locks, getWorkspaceStatus, getConversationWorkspace = null,
   plan = planChatRead, catalogFor = buildAuthorizedCatalog, git = runProposalGit }) {
   return async function requestPermission({ lastUserMessage, turnId, turns }) {
     let release;
     try {
       let status;
       try { status = await getWorkspaceStatus(); } catch { status = null; }
+      const expected = getConversationWorkspace ? await getConversationWorkspace(turns.get(turnId)?.conversationId) : null;
+      if (expected && status?.workspace !== expected) throw new Error();
       let workspace; let identity; let catalog = [];
       try {
         if (status?.available && status.running && typeof status.workspace === 'string' && status.workspace.startsWith('/')) {

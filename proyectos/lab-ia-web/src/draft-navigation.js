@@ -26,9 +26,9 @@ export function createDraftNavigation() {
   return {
     getSnapshot: () => snapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    request(action, { draft = '', busy = false } = {}) {
+    request(action, { draft = '', busy = false, requiresConfirmation = false } = {}) {
       if (busy || snapshot.phase !== 'idle') return false;
-      if (hasDraft(draft)) {
+      if (hasDraft(draft) || requiresConfirmation) {
         pending = action;
         publish('confirming');
       } else void run(action);

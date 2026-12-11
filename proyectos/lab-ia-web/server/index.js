@@ -2,6 +2,7 @@ import { resolveRuntimePaths, requireRuntimeDatabase } from './runtime-paths.js'
 import { createTurnStore } from './turn-store.js';
 import { createSecurityStore } from './security-store.js';
 import { createAuthHandler } from './auth.js';
+import { createConversationProjects } from './conversation-projects.js';
 import { createPrivateChatRoutes } from './chat-routes.js';
 import { createPrivateWorkspaceRoutes } from './workspace-routes.js';
 import { createPrivateProposalHandlers } from './proposal-security.js';
@@ -356,11 +357,15 @@ const changeProposal = createChangeProposalHandler({ store: proposalStore, locks
 const applyChangeProposal = createApplyChangeProposalHandler({ store: proposalStore, locks: proposalLocks,
   getWorkspaceStatus: () => getOpenCodeStatus({ checkCLI: false }), json });
 
+const conversationProjects = createConversationProjects({ database, inspectActive: inspectOpenCode,
+  readRecentWorkspaces: () => readFile(recentWorkspacesFile, 'utf8'), realpath, stat });
+
 const turns = createTurnStore();
 const turnCleanup = setInterval(() => turns.cleanup(), 30_000);
 turnCleanup.unref();
 const requestReadPermission = createChatReadPermission({ actionStore, locks: proposalLocks,
-  getWorkspaceStatus: () => getOpenCodeStatus({ checkCLI: false }) });
+  getWorkspaceStatus: () => getOpenCodeStatus({ checkCLI: false }),
+  getConversationWorkspace: id => conversationProjects.requireMatching(id) });
 const readContinuation = createChatReadContinuation({ turnStore: turns, actionStore,
   ...createChatPersistence(database), loadAgent: id => loadAgentInstructions(agentsDir, id) });
 const chat = createChatHandler({ database, json, turns, requestReadPermission,
@@ -374,7 +379,7 @@ const privateProposals = createPrivateProposalHandlers({ securityStore, json, ch
 const securityCleanup = setInterval(() => securityStore.cleanup(), 30_000);
 securityCleanup.unref();
 
-const privateChat = createPrivateChatRoutes({ store: securityStore, database, chat, addUserMessage, json,
+const privateChat = createPrivateChatRoutes({ projects: conversationProjects, store: securityStore, database, chat, addUserMessage, json,
   checkAgents: checkAgentsDir,
   loadAgent: id => loadAgentInstructions(agentsDir, id),
   listAgents: async () => (await readdir(agentsDir, { withFileTypes: true }))
@@ -384,7 +389,7 @@ const privateChat = createPrivateChatRoutes({ store: securityStore, database, ch
     .sort((a, b) => a.filename.localeCompare(b.filename)),
 });
 
-const privateWorkspaces = createPrivateWorkspaceRoutes({ securityStore, json,
+const privateWorkspaces = createPrivateWorkspaceRoutes({ securityStore, json, projects: conversationProjects,
   readRecentWorkspaces: () => readFile(recentWorkspacesFile, 'utf8'), stat,
   inspectOpenCode, getOpenCodeStatus, queryOpenCode, workspaceSummaryConfig,
   inspectWorkspaceSnapshot, runWorkspaceSummary, runLabOpen,

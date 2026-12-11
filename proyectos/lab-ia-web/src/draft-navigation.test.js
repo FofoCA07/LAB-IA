@@ -109,3 +109,12 @@ test('suscripción liberada y snapshots sin contenido privado', async () => {
   unsubscribe(); navigation.cancel(); await settle();
   assert.equal(updates, 1);
 });
+
+test('aviso de contexto requiere confirmación incluso sin borrador; cancelar no ejecuta', async () => {
+  const navigation=createDraftNavigation();let calls=0;
+  navigation.request(()=>calls++,{draft:'',requiresConfirmation:true});
+  assert.equal(navigation.getSnapshot().phase,'confirming');assert.equal(calls,0);
+  navigation.cancel();assert.equal(calls,0);
+  navigation.request(()=>calls++,{requiresConfirmation:true});navigation.confirm();await settle();
+  assert.equal(calls,1);
+});

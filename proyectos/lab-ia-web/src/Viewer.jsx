@@ -3,6 +3,7 @@ import './Viewer.css';
 import { createLabApi } from './lab-api';
 import HistoryPanel from './HistoryPanel';
 import DraftDialog from './DraftDialog';
+import { normalizeProjectContext, reconcileProjectContext, projectContextLabel } from './project-context.js';
 import { createDraftNavigation, hasDraft } from './draft-navigation.js';
 
 function agentName(id) {
@@ -20,12 +21,18 @@ function conversationTitle(content) {
 async function postConversation(api, path, body, failureMessage) {
   try {
     const response = await api.privatePost(`/api/lab/api/conversations${path}`, body);
-    if (!response.ok) throw new Error();
+    if (!response.ok) {
+      if (response.status === 409 && (await response.json().catch(() => null))?.code === 'PROJECT_CONTEXT') {
+        throw Object.assign(new Error('El proyecto cambió o no está verificado. Consulta el contexto antes de continuar.'), { code: 'PROJECT_CONTEXT' });
+      }
+      throw new Error();
+    }
     const data = await response.json();
     if (!Number.isSafeInteger(data?.id) || data.id <= 0) throw new Error();
     return data;
-  } catch {
-    throw new Error(failureMessage);
+  } catch (error) {
+    if (error.code === 'PROJECT_CONTEXT') throw error;
+    throw new Error(failureMessage, { cause: error });
   }
 }
 
@@ -115,6 +122,11 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
   const [navigation] = useState(createDraftNavigation);
   const navigationState = useSyncExternalStore(navigation.subscribe, navigation.getSnapshot, navigation.getSnapshot);
   const [workspaceUncertain, setWorkspaceUncertain] = useState(false);
+  const [activeProjectContext, setActiveProjectContext] = useState(null);
+  const [conversationProjectContext, setConversationProjectContext] = useState(null);
+  const [contextNotice, setContextNotice] = useState(null);
+  const currentProject = conversationId === null ? normalizeProjectContext(activeProjectContext)
+    : reconcileProjectContext(conversationProjectContext, activeProjectContext);
   useEffect(() => () => navigation.invalidate(), [navigation]);
   useEffect(() => {
     if (!hasDraft(draft)) return;
@@ -123,9 +135,16 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     return () => window.removeEventListener('beforeunload', warn);
   }, [draft]);
 
-  function requestNavigation(action) {
-    return navigation.request(action, { draft,
-      busy: requestInProgress.current || Boolean(openingRequest.current) || activationPending.current });
+  function requestNavigation(action, notice = null) {
+    const busy = requestInProgress.current || Boolean(openingRequest.current) || activationPending.current;
+    if (busy || navigation.getSnapshot().phase !== 'idle') return false;
+    setContextNotice(notice);
+    return navigation.request(action, { draft, busy, requiresConfirmation: Boolean(notice) });
+  }
+  function requestConversation(id) {
+    const context = normalizeProjectContext(history.find(row => row.id === id)?.projectContext);
+    const notice = context.canContinue ? null : projectContextLabel(context);
+    return requestNavigation(isCurrent => openConversation(id, isCurrent, Boolean(notice)), notice);
   }
   const cancelNavigation = useCallback(() => navigation.cancel(), [navigation]);
 
@@ -272,6 +291,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     setActiveWorkspaceError('');
     setActiveWorkspace(null);
     setInfrastructure(null);
+    setActiveProjectContext(null);
     try {
       const response = await api.privateGet('/api/lab/api/workspaces/active', { signal });
       if (!response.ok) throw new Error();
@@ -281,6 +301,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
         || data.active !== (data.running && data.workspace !== null)) throw new Error();
       if (!signal?.aborted && requestId === activeWorkspaceRequest.current) {
         setInfrastructure(data);
+        setActiveProjectContext(normalizeProjectContext(data.projectContext));
         setActiveWorkspace(data.active ? data.workspace : null);
       }
       return data;
@@ -295,7 +316,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
   }, [api]);
 
   useEffect(() => {
-    if (activeSection !== 'Proyectos') return;
+    if (!['Chat', 'Historial', 'Proyectos'].includes(activeSection)) return;
     const controller = new AbortController();
     async function refresh() {
       // Defer state updates out of the effect; aborted mounts issue no request.
@@ -558,7 +579,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     }
   }
 
-  async function openConversation(id, isCurrent) {
+  async function openConversation(id, isCurrent, contextAcknowledged = false) {
     if (requestInProgress.current || openingRequest.current) return;
     const controller = new AbortController();
     openingRequest.current = controller;
@@ -575,6 +596,11 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
           && typeof message.contenido === 'string' && message.contenido.trim()
           && typeof message.creado_en === 'string' && Number.isFinite(Date.parse(message.creado_en)))) {
         throw new Error('La conversación contiene datos no válidos.');
+      }
+      const project = normalizeProjectContext(data.conversation.projectContext);
+      if (!project.canContinue && !contextAcknowledged) {
+        setHistory(previous => previous.map(row => row.id === id ? { ...row, projectContext: project } : row));
+        throw new Error('El contexto del proyecto cambió. Revisa la advertencia del Historial y vuelve a abrir la conversación para consultarla.');
       }
       const agentId = data.conversation.agente_id;
       const agentResponse = await api.privateGet(`/api/lab/api/agents/${encodeURIComponent(agentId)}`, { signal: controller.signal });
@@ -595,6 +621,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
       setPendingRead(null);
       setReadStatusError('');
       setConversationId(id);
+      setConversationProjectContext(project);
       setActiveAgentId(agentId);
       setLoadedAgent({ id: agentId, content: agent.content });
       setAgentLoading(false);
@@ -621,6 +648,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     setPendingRead(null);
     setMessages([]);
     setConversationId(null);
+    setConversationProjectContext(null);
     setDraft('');
     setError('');
   }
@@ -681,7 +709,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
   async function sendMessage() {
     const submittedDraft = draft;
     const content = submittedDraft.trim();
-    if (navigation.getSnapshot().phase !== 'idle' || activationPending.current || workspaceUncertain) return;
+    if (navigation.getSnapshot().phase !== 'idle' || activationPending.current || workspaceUncertain || !currentProject.canContinue || activeWorkspaceLoading) return;
     if (!content || (pendingRead && ['awaiting_permission', 'continuing'].includes(pendingRead.state)) || requestInProgress.current || openingRequest.current || !agentReady) return;
 
     const nextMessages = [...messages, { role: 'user', content }];
@@ -704,6 +732,9 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
         }, 'No se pudo crear la conversación. Comprueba el servidor local.');
         activeConversationId = conversation.id;
         setConversationId(activeConversationId);
+        const project = normalizeProjectContext(conversation.projectContext);
+        setConversationProjectContext(project);
+        if (!project.canContinue) throw Object.assign(new Error('No se pudo verificar el proyecto de la conversación. El borrador no se ha enviado.'), { code: 'PROJECT_CONTEXT' });
       }
       await postConversation(api, `/${activeConversationId}/messages`, {
         content,
@@ -714,7 +745,12 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
       setDraft(current => current === submittedDraft ? '' : current);
 
       const response = await api.privatePost(`/api/lab/api/conversations/${activeConversationId}/respond`, {});
-      if (!response.ok) throw new Error('No se pudo generar o guardar la respuesta.');
+      if (!response.ok) {
+        if (response.status === 409 && (await response.json().catch(() => null))?.code === 'PROJECT_CONTEXT') {
+          throw Object.assign(new Error('El proyecto cambió; no se inició una respuesta en otro workspace.'), { code: 'PROJECT_CONTEXT' });
+        }
+        throw new Error('No se pudo generar o guardar la respuesta.');
+      }
       const data = await response.json().catch(() => {
         throw new Error('El servidor no devolvió una respuesta válida.');
       });
@@ -734,6 +770,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
       }
       setMessages([...nextMessages, { role: 'assistant', content: data.message.content }]);
     } catch (requestError) {
+      if (requestError.code === 'PROJECT_CONTEXT') setConversationProjectContext(null);
       setError(userSaved ? `No se pudo obtener una respuesta. ${requestError instanceof TypeError
         ? 'Comprueba que el servidor local esté disponible.'
         : requestError.message} Puedes volver a enviar un mensaje.` : requestError.message);
@@ -751,6 +788,10 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
   }
 
   const draftDialog = <DraftDialog open={navigationState.phase === 'confirming'}
+    {...(contextNotice ? { title: 'Revisar contexto del proyecto',
+      description: `${contextNotice}. Podrás consultar los mensajes sin activar otro proyecto. El envío seguirá bloqueado si no se verifica el proyecto de origen.${hasDraft(draft) ? ' También se descartará el mensaje sin enviar si continúas.' : ''}`,
+      cancelLabel: hasDraft(draft) ? 'Seguir escribiendo' : 'Cancelar',
+      confirmLabel: hasDraft(draft) ? 'Descartar y consultar' : 'Consultar sin cambiar proyecto' } : {})}
     onCancel={cancelNavigation} composerRef={composerRef}
     onConfirm={() => navigation.confirm({ busy: requestInProgress.current
       || Boolean(openingRequest.current) || activationPending.current })} />;
@@ -843,7 +884,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
           {activeSection === 'Historial' && (
             <HistoryPanel history={history} loading={historyLoading} error={historyError}
               openError={openError} openingId={openingId} busy={isLoading}
-              onOpen={id => requestNavigation(isCurrent => openConversation(id, isCurrent))} formatAgent={agentName} />
+              onOpen={requestConversation} formatAgent={agentName} />
           )}
           {activeSection === 'Configuración' && (
             <>
@@ -966,6 +1007,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     <main className="viewer" aria-labelledby="viewer-title">
       {draftDialog}
       {navigationState.failed && <p className="chat-error" role="alert">No se pudo completar la navegación. Tu contexto se conserva.</p>}
+      {!currentProject.canContinue && <p className="chat-error" role="status">{projectContextLabel(currentProject)}. Puedes consultar los mensajes. Para continuar, activa explícitamente el proyecto correspondiente o inicia una conversación en un proyecto verificado.</p>}
       {workspaceUncertain && <p className="chat-error" role="alert">Confirma la activación del workspace en Proyectos antes de enviar mensajes.</p>}
       <header className="viewer-header">
         <div>
@@ -979,7 +1021,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
             onClick={() => requestNavigation(newChat)}>Nuevo chat</button>
           <div className="workspace-label">
             <span>Workspace</span>
-            <code>/workspace</code>
+            <span>{projectContextLabel(currentProject)}</span>
           </div>
         </div>
       </header>
@@ -1046,7 +1088,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
           />
           <div className="composer-footer">
             <span>{activeAgentName} · Qwen3:8b</span>
-            <button type="button" disabled={navigationState.phase !== 'idle' || workspaceActivating || workspaceUncertain || isLoading || (pendingRead && ['awaiting_permission', 'continuing'].includes(pendingRead.state)) || openingId !== null || !draft.trim() || !agentReady} onClick={sendMessage}>Enviar</button>
+            <button type="button" disabled={!currentProject.canContinue || activeWorkspaceLoading || navigationState.phase !== 'idle' || workspaceActivating || workspaceUncertain || isLoading || (pendingRead && ['awaiting_permission', 'continuing'].includes(pendingRead.state)) || openingId !== null || !draft.trim() || !agentReady} onClick={sendMessage}>Enviar</button>
           </div>
         </div>
         <p className="composer-note">Enter para enviar · Shift+Enter para una nueva línea. Los mensajes se guardan localmente y pueden recuperarse desde Historial.</p>

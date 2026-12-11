@@ -634,3 +634,13 @@
 .draft-dialog .draft-discard {
   border-color: var(--danger);
 }
+
+.conversation-project {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.workspace-label {
+  max-width: min(100%, 320px);
+  overflow-wrap: anywhere;
+}
