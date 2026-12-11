@@ -10,7 +10,8 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   const [proposalInputs,setProposalInputs] = useState({});
   const [parameters,setParameters] = useState([{}, {}, {}]);
   const [sample,setSample] = useState('Texto sintético para comprobar el paso.');
-  const [error,setError] = useState(''),[loading,setLoading] = useState(true),[busy,setBusy] = useState(false),[approving,setApproving] = useState(false);
+  const [error,setError] = useState(''),[loading,setLoading] = useState(true),[busy,setBusy] = useState(false),[approvingTask,setApprovingTask] = useState(null);
+  const approving=approvingTask!==null;
   const pending = useRef(false),approvalPending = useRef(false),mounted = useRef(false);
   const requestVersion=useRef(0);
   const load = useCallback(async () => {
@@ -53,16 +54,16 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   async function approve(task) {
     if(approvalPending.current||pending.current||!task.approvalId)return;
     if(!window.confirm(taskApprovalDescription(task)))return;
-    approvalPending.current=true;setApproving(true);setError('');
+    approvalPending.current=true;setApprovingTask(task.id);setError('');
     try {
       const response=await api.privatePost('/api/lab/api/actions/decision',{actionId:task.approvalId,decision:'approve_once'});
       await load();if(!response.ok)throw Error();
     }catch{if(mounted.current)setError('El paso no se completó. Revisa tarea, sesión y proyecto; no se reintentó automáticamente.');}
-    finally{approvalPending.current=false;if(mounted.current)setApproving(false);}
+    finally{approvalPending.current=false;if(mounted.current)setApprovingTask(null);}
   }
   return <main className="tasks-panel" aria-labelledby="tasks-title">
     <h1 id="tasks-title">Tareas supervisadas</h1>
-    <p>Planes explícitos, sin planificación IA. Verificaciones, lectura autorizada y propuestas revisables de texto del proyecto. No escribe archivos ni ejecuta comandos.</p>
+    <p>Planes explícitos, sin planificación IA. Verificaciones, lectura autorizada y propuestas revisables de texto del proyecto. No escribe en el proyecto. Las validaciones usan una copia temporal y no ejecutan código.</p>
     <p className="tasks-notice">Estado volátil: reiniciar el backend pierde tareas y aprobaciones. Los contenidos leídos también viven en memoria. No hay recuperación automática ni trabajos remotos.</p>
     <form onSubmit={event=>void create(event)} className="task-card">
       <label htmlFor="task-objective">Objetivo</label>
@@ -88,6 +89,13 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
             {steps.slice(0,index).map((value,i)=>value==='read_file'?<option key={i} value={i+1}>Paso {i+1}: {parameters[i]?.path??'README.md'}</option>:null)}
           </select>:<input id={`task-source-${index}`} type="number" min={1} max={Math.max(1,index)} value={parameters[index]?.sourceStep??1}
             disabled={busy||approving} onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,sourceStep:Number(e.target.value)}:value))} required />}
+        </>}
+        {action==='validate_proposal'&&<>
+          <label htmlFor={`task-proposal-source-${index}`}>Propuesta anterior que se validará</label>
+          <select id={`task-proposal-source-${index}`} value={parameters[index]?.proposalStep??(steps.slice(0,index).indexOf('prepare_proposal')+1)} disabled={busy||approving}
+            onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,proposalStep:Number(e.target.value)}:value))}>
+            {steps.slice(0,index).map((value,i)=>value==='prepare_proposal'?<option key={i} value={i+1}>Propuesta del paso {i+1}</option>:null)}
+          </select><p className="tasks-notice">Un archivo en una copia mínima privada; sin ejecutar el código ni aplicar al original.</p>
         </>}
         {action==='prepare_proposal'&&<>
           <label htmlFor={`task-proposed-${index}`}>Contenido completo propuesto del paso {index+1}</label>
@@ -126,7 +134,18 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
           <p className="tasks-notice">Guarda antes de solicitar aprobación. Cambiar la entrada actualiza la versión; no genera ni aplica el diff.</p>
         </div>}
         {step.action==='prepare_proposal'&&<details><summary>Contenido propuesto para autorización</summary><pre className="task-read-content" tabIndex={0}>{step.inputSummary.proposedContent||'(Contenido vacío)'}</pre></details>}
-        {step.result&&step.action==='prepare_proposal'?<section aria-label="Propuesta revisable">
+        {step.action==='validate_proposal'&&<p>Validación de la propuesta del paso {step.inputSummary.proposalStep}: {task.steps[step.inputSummary.proposalStep-1].result?.path??'Pendiente de preparar'}. {step.result?'':step.state==='failed'?'VALIDACIÓN FALLIDA.':'NO VERIFICADO; requiere autorización independiente.'}</p>}
+        {step.action==='validate_proposal'&&approvingTask===task.id&&task.steps.find(item=>item.state==='pending')?.id===step.id&&<p role="status">Validando copia temporal…</p>}
+        {step.result&&step.action==='validate_proposal'?<section aria-label="Resultado de validación en copia">
+          <h3>Validado en copia temporal: {step.result.path}</h3>
+          <p role="status">Validación exitosa · Original sin cambios · Copia eliminada</p>
+          <p className="tasks-notice">No significa probado funcionalmente. No se compiló ni ejecutó el código.</p>
+          <p>Propuesta: <code>{step.result.proposalId}</code> · Versión {step.result.proposalVersion}</p>
+          <p>Original SHA-256: <code title={step.result.originalHash}>{step.result.originalHash.slice(0,16)}…</code></p>
+          <p>Resultado SHA-256: <code title={step.result.resultHash}>{step.result.resultHash.slice(0,16)}…</code></p>
+          <p>{step.result.fileCount} archivo · {step.result.copyBytes} bytes · {step.result.validatedAt}</p>
+          <p>Evidencia verificada en ese momento; no garantiza vigencia futura.</p>
+        </section>:step.result&&step.action==='prepare_proposal'?<section aria-label="Propuesta revisable">
           <h3>Propuesta: {step.result.path}</h3>
           <p role="status">{step.result.state==='rejected'?'Rechazada':'Lista para revisión'} · NO APLICABLE</p>
           <p>Snapshot verificado al crear; no garantiza vigencia futura. +{step.result.added} / −{step.result.removed} líneas.</p>
@@ -145,7 +164,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
         {step.error&&<p>{step.error}</p>}
       </li>)}</ol>
       <div className="task-controls">
-        {task.state==='ready'&&<button disabled={busy||approving||task.steps.some(step=>step.action==='prepare_proposal'&&proposalInputs[step.id]!==undefined&&proposalInputs[step.id]!==step.inputSummary.proposedContent)} onClick={()=>void control(task,'request_step')}>Solicitar aprobación del siguiente paso</button>}
+        {task.state==='ready'&&<button disabled={busy||approving||task.steps.some(step=>step.action==='prepare_proposal'&&proposalInputs[step.id]!==undefined&&proposalInputs[step.id]!==step.inputSummary.proposedContent)} onClick={()=>void control(task,'request_step')}>{task.steps.find(step=>step.state==='pending')?.action==='validate_proposal'?'Validar en copia: solicitar autorización':'Solicitar aprobación del siguiente paso'}</button>}
         {task.state==='awaiting_approval'&&<button disabled={busy||approving} onClick={()=>void approve(task)}>Permitir siguiente paso una vez</button>}
         {['ready','awaiting_approval','running'].includes(task.state)&&<button disabled={busy} onClick={()=>void control(task,'pause')}>Pausar</button>}
         {task.state==='paused'&&<button disabled={busy||approving} onClick={()=>void control(task,'resume')}>Reanudar sin ejecutar</button>}

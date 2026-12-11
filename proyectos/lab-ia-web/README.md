@@ -106,7 +106,7 @@ solo existen en memoria del backend. Reiniciarlo pierde todo y nunca reanuda
 trabajos. No se crea esquema SQLite ni migración. Límites: 32 tareas por instancia,
 512 recibos y unas 120 transiciones por tarea; al agotarlos se rechaza nueva
 actividad. No hay borrado automático ni recuperación persistente. No se deben
-incorporar efectos externos mientras se dependa de esta recuperación volátil.
+incorporar efectos persistentes sobre proyectos mientras se dependa de esta recuperación volátil.
 Logout desmonta la vista y elimina sus campos de memoria del navegador; no elimina
 las tareas compartidas del backend ni constituye una orden de cancelación global.
 Una sesión revocada no puede autorizar ni completar un paso pendiente.
@@ -257,3 +257,80 @@ pendiente de LAB-WEB-03 conserva sus riesgos y requiere respaldo y autorización
 propios. No iniciar producción para validar esta fase. La aceptación aislada
 no autoriza despliegue, ejecución de contenido ni aplicación de propuestas.
 Meta A continúa pospuesta y NO-GO productivo.
+
+### LAB-AUTO-04: validación en copia temporal
+
+`validate_proposal` recibe solo `{proposalStep}`: un paso anterior de
+`prepare_proposal` de la misma tarea. No admite rutas, comandos, contenidos nuevos
+ni IDs arbitrarios. Un plan puede validar como máximo dos propuestas diferentes,
+una vez cada una; un fallo admite los reintentos explícitos existentes, con otra
+aprobación y un directorio nuevo. No vuelve a ejecutar un paso completado.
+
+Leer, preparar el diff y validar la copia requieren tres aprobaciones distintas.
+La autorización de copia vincula tarea/paso/proyecto/versión y propuesta/versión,
+archivo y hashes original/propuesto. No autoriza aplicar al proyecto original.
+Se conservan los guards de sesión, origen y CSRF, el plazo de aprobación y las
+revalidaciones de contexto. Rechazar la propuesta invalida su permiso pendiente;
+pausar/cancelar durante la operación impide publicar y ejecuta la limpieza.
+
+El validador reutiliza la evidencia privada de lectura: confirma identidad y
+SHA-256 del original antes de crear la copia, después de escribirla y después de
+limpiarla. No usa un DTO del cliente como prueba de lectura. Rechaza snapshots
+obsoletos, permisos/contexto incompatibles y propuestas rechazadas. Conserva la
+política de LAB-AUTO-02: rutas relativas autorizadas, sin traversal, symlinks,
+hardlinks inesperados, dispositivos ni archivos especiales.
+
+Solo Linux con procfs y apertura segura. Se crea un directorio exclusivo bajo
+`/tmp` con modo 0700 y un archivo nuevo de modo 0600. La copia tiene un nombre
+interno fijo; la ruta relativa del proyecto es metadata, nunca destino de
+escritura. No se copian el workspace completo, `.git`, dependencias ni secretos.
+No se crean hardlinks/symlinks. El directorio permanece anclado a un descriptor;
+la creación usa O_EXCL/O_NOFOLLOW. Se comprueban identidad, propietario, permisos,
+número de enlaces, tamaño y la ausencia de archivos adicionales.
+
+Primero se escriben y verifican los bytes originales en la copia. Después se
+reemplazan únicamente sus bytes por el contenido propuesto y se verifica el
+resultado exacto y su hash. Se regenera el diff con el generador determinista ya
+existente y se compara con la propuesta; no se llama al aplicador productivo ni
+se utiliza shell para escribir. El helper de diff usa sus ejecutables fijos,
+sin shell, sin scripts del workspace y sin ejecución del contenido propuesto.
+
+Límites: un archivo de hasta 8 KiB por validación, dos copias simultáneas por
+almacén de tareas y dos pasos de validación por tarea. No se retiene contenido
+adicional de la copia en los resultados. Se conservan los límites de tareas,
+recibos, intentos, body e historial existentes. Presupuesto total de 10 s mediante
+checkpoints; no garantiza interrumpir instantáneamente una operación del kernel.
+
+El resultado identifica tarea, paso, propuesta y versión, proyecto, archivo,
+hash original y temporal, bytes, un archivo afectado, diff comprobado, fecha y
+limpieza confirmada. La UI presenta hashes resumidos, estados y errores
+sanitizados; el contenido sigue renderizándose como texto. Un paso pendiente es
+NO VERIFICADO; un fallo no publica un resultado exitoso. No se revelan las rutas
+internas del temporal ni mensajes de sistema.
+
+**Validado en copia temporal no significa probado funcionalmente.** No compila,
+no ejecuta pruebas, no ejecuta el código y no demuestra corrección del programa.
+No existe botón Aplicar ni autorización de escritura sobre el proyecto original.
+La evidencia es válida en el momento de observación, no garantiza que el original
+permanezca inmutable después frente a otros escritores.
+
+La copia se elimina antes de publicar éxito, también ante fallos, pausa o
+cancelación. La limpieza cierra descriptores y elimina solo el archivo conocido y
+su directorio verificado; no usa limpieza recursiva global. Si no puede acreditar
+la identidad o la limpieza, falla con `COPY_CLEANUP` y exige revisión operativa,
+sin borrar recursos desconocidos ni declarar éxito. Este fallo se conserva aun
+si coincidió con pausa/cancelación; no admite reintento y bloquea nuevas
+validaciones en la instancia hasta revisión operativa. Reiniciar no acredita
+que un residuo haya sido conciliado. Una caída abrupta del proceso
+podría dejar un temporal privado: no hay recolector automático ni recuperación
+persistente. Los permisos no aíslan procesos del mismo UID ni un administrador
+privilegiado. No se afirma impedir modificaciones externas del filesystem.
+
+Despliegue futuro separado: actualizar conjuntamente frontend, task-store,
+validador y contrato shared, verificar Linux/procfs, permisos y espacio de `/tmp`,
+política de temporales y recuperación ante caída. No hay migraciones nuevas ni
+persistencia de tareas; siguen pendientes las condiciones de despliegue de
+LAB-WEB-03. No iniciar producción ni aplicar al original para probar esta fase.
+La capacidad siguiente sería una comprobación estática acotada y expresamente
+autorizada sobre la copia, sin ejecutar scripts ni código del proyecto.
+Meta A sigue pospuesta y NO-GO productivo.
