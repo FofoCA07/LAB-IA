@@ -189,3 +189,71 @@ a SQLite productivo. La inicialización previa de LAB-WEB-03 y sus respaldos sig
 requiriendo un plan/autorización separados. Retirar código no revierte datos de
 SQLite ni recupera tareas volátiles; no borrar tablas ni HOME como rollback.
 La aceptación usa datos sintéticos y no autoriza despliegue. Meta A sigue pospuesta.
+
+### LAB-AUTO-03: propuestas revisables, sin aplicación
+
+Un plan explícito puede incluir `prepare_proposal` después de `read_file`.
+Sus únicos parámetros son `sourceStep` (lectura anterior de la misma tarea) y
+`proposedContent` (contenido completo explícito, no generado por IA). La UI
+permite seleccionar esa lectura al preparar el plan, revisar la entrada y,
+tras las aprobaciones independientes, consultar original, propuesta y diff.
+Después de una lectura completa también permite introducir o ajustar el texto
+mediante `set_proposal` con tarea/paso/versión exactos. Solo modifica la entrada
+en memoria mientras está pendiente, sin aprobación en curso; revalida proyecto
+y sesión y aumenta la versión antes de solicitar una autorización nueva.
+El contenido vacío propone vaciar el contenido; no elimina el archivo. Un
+contenido idéntico genera una propuesta sin cambios. Se puede rechazar el
+resultado sin borrar su evidencia; si otro paso esperaba aprobación, se invalida
+esa autorización y vuelve a solicitarse con la versión nueva. No existe botón ni autorización de aplicar.
+
+La lectura conserva evidencia privada en memoria asociada al resultado real:
+identidad de archivo, versión de metadata y SHA-256. Copiar o fabricar un DTO
+no proporciona esa evidencia. La preparación revalida permisos de lectura,
+catálogo Git, contexto e identidad, vuelve a leer y compara el hash antes y
+después de generar el diff. No utiliza rutas aportadas por el cliente para
+seleccionar otro archivo. Una lectura truncada se rechaza para diff completo;
+un snapshot modificado o incompatible exige volver a leer mediante otra tarea,
+no actualizar silenciosamente el original. Los errores no incluyen rutas del
+host ni mensajes internos.
+
+Se reutiliza `generateDeterministicDiff`, también usado por change proposals:
+helper existente con ejecutables y argumentos fijos, pipes anónimos y
+`shell:false`; Git `diff --no-index` sin hooks, textconv ni diff externo.
+No recibe comandos del usuario y no escribe archivos ni índice. No se reutiliza
+el registro de propuestas aplicables porque dispone de `claim/apply`. Estas
+propuestas internas tienen `applicable:false` y no se registran en ese almacén.
+Preparar el diff no concede permisos para aplicar; usar su ID en la ruta de
+aplicación existente no encuentra una propuesta registrada.
+
+Cada propuesta vincula tarea, paso, lectura fuente, proyecto, archivo relativo,
+hash, identidad opaca, versión de ejecución y fecha. La aprobación existente de
+Acciones se liga también a los parámetros exactos, versión y expiración e indica
+archivo y hash del contenido propuesto. Sesión/CSRF/origen y contexto se
+revalidan; pausa, cancelación o expiración durante la operación impiden publicar.
+Los reintentos necesitan autorización nueva y no duplican resultados completados.
+
+Límites: original completo y propuesta de hasta 8 KiB UTF-8 cada uno; diff de
+hasta 32 KiB; hasta dos pasos de propuesta por tarea; ocho pasos y 32 tareas por
+instancia por defecto. El cuerpo HTTP conserva su límite conjunto de 24 KiB,
+incluido el escapado JSON: un plan que lo exceda se rechaza aunque sus campos
+individuales sean válidos. Presupuesto de generación/revalidación de 3 s,
+comprobado en checkpoints; no garantiza interrupción inmediata del kernel.
+El helper existente limita a 128 KiB su salida antes del límite adicional del
+adaptador. Entradas, resultados y eventos quedan acotados; no hay un historial
+ilimitado ni persistencia nueva. Rechazar conserva el snapshot para revisión.
+
+La UI renderiza texto escapado y permite recorrer los bloques con teclado.
+`verified_at_creation` significa verificado al crear, no vigencia perpetua.
+Los locks no impiden escrituras externas tras la comprobación; esta fase no
+ofrece una autorización de aplicación futura. No se garantiza detectar todo
+secreto en texto ni se debe introducir contenido privado innecesario. Tareas,
+lecturas y propuestas siguen siendo volátiles y compartidas por los operadores
+autenticados conforme al modelo existente; logout no purga el almacén global.
+
+Despliegue futuro separado: actualizar juntos frontend, módulos de tareas,
+lector y contratos shared; conservar el helper y sus prerrequisitos Linux/Git/
+Python ya existentes. LAB-AUTO-03 no añade tablas ni migraciones; la inicialización
+pendiente de LAB-WEB-03 conserva sus riesgos y requiere respaldo y autorización
+propios. No iniciar producción para validar esta fase. La aceptación aislada
+no autoriza despliegue, ejecución de contenido ni aplicación de propuestas.
+Meta A continúa pospuesta y NO-GO productivo.

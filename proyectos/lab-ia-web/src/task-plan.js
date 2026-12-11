@@ -1,17 +1,20 @@
+import { validProposedContent, validTaskProposal } from '../shared/task-proposal-contract.js';
 import { validTaskFilePath, validTaskReadResult, taskReadLimits } from '../shared/task-file-contract.js';
-export const taskActions = Object.freeze({verify_context:'Verificar proyecto',measure_text:'Medir texto proporcionado',review_plan:'Resumir avance',read_file:'Leer archivo autorizado',inspect_read_result:'Consultar resultado de lectura'});
+export const taskActions = Object.freeze({verify_context:'Verificar proyecto',measure_text:'Medir texto proporcionado',review_plan:'Resumir avance',read_file:'Leer archivo autorizado',inspect_read_result:'Consultar resultado de lectura',prepare_proposal:'Preparar propuesta no aplicable'});
 export const taskStates = Object.freeze({ready:'Lista',awaiting_approval:'Esperando aprobación',running:'Ejecutando',paused:'Pausada',pausing:'Pausando al finalizar comprobación',cancelling:'Cancelando al finalizar comprobación',cancelled:'Cancelada',failed:'Fallida',completed:'Finalizada'});
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const text = (value,max) => typeof value==='string' && value.length>0 && value.length<=max;
 export function explicitTaskPlan(objective, actions, sample, parameters = []) {
   return {objective,steps:actions.map((action,index)=>({action,params:action==='measure_text'?{text:sample,minLength:1}
     :action==='read_file'?{path:parameters[index]?.path??'README.md'}
+      :action==='prepare_proposal'?{sourceStep:parameters[index]?.sourceStep??1,proposedContent:parameters[index]?.proposedContent??''}
       :action==='inspect_read_result'?{sourceStep:parameters[index]?.sourceStep??1}:{}}))};
 }
 export function taskApprovalDescription(task) {
   const index=task.steps.findIndex(step=>step.state==='pending'),step=task.steps[index];
   if(!step)throw Error('No hay paso pendiente');
   const target=step.action==='read_file'?` Archivo: ${step.inputSummary.path}; solo lectura, máximo ${taskReadLimits.resultBytes} bytes devueltos.`
+    :step.action==='prepare_proposal'?` Lectura del paso ${step.inputSummary.sourceStep}. Preparar diff NO autoriza aplicar. Revisa el contenido propuesto en el paso.`
     :step.action==='inspect_read_result'?` Resultado del paso ${step.inputSummary.sourceStep} de esta tarea.`:'';
   return `Permitir una vez: ${step.label}.${target} Proyecto: ${task.project.name}. Tarea ${task.id}, paso ${index+1}, versión ${task.version}. No escribe. No ejecuta archivos ni comandos.`;
 }
@@ -30,8 +33,14 @@ export function parseTaskList(data) {
       if(step.action==='read_file' && (!validTaskFilePath(step.inputSummary?.path)||step.inputSummary.permission!=='read_once'
         ||step.inputSummary.maxFileBytes!==taskReadLimits.fileBytes||step.inputSummary.maxResultBytes!==taskReadLimits.resultBytes
         ||(step.result!==null&&(!validTaskReadResult(step.result)||step.result.path!==step.inputSummary.path||step.state!=='completed'))))throw Error('Invalid read step');
-      if(step.action==='inspect_read_result' && (!Number.isSafeInteger(step.inputSummary?.sourceStep)||step.inputSummary.sourceStep<1
+      if(['inspect_read_result','prepare_proposal'].includes(step.action) && (!Number.isSafeInteger(step.inputSummary?.sourceStep)||step.inputSummary.sourceStep<1
         ||step.inputSummary.sourceStep>index||task.steps[step.inputSummary.sourceStep-1]?.action!=='read_file'))throw Error('Invalid result reference');
+      if(step.action==='prepare_proposal' && (!validProposedContent(step.inputSummary.proposedContent)
+        || (step.result!==null && (!validTaskProposal(step.result) || step.result.taskId!==task.id || step.result.stepId!==step.id
+          || step.result.projectId!==task.project.id || step.result.sourceStep!==step.inputSummary.sourceStep
+          || step.result.path!==task.steps[step.inputSummary.sourceStep-1].inputSummary.path
+          || step.result.originalContent!==task.steps[step.inputSummary.sourceStep-1].result?.content
+          || step.result.proposedContent!==step.inputSummary.proposedContent || step.state!=='completed'))))throw Error('Invalid proposal');
     }
     if(task.completedSteps!==task.steps.filter(step=>step.state==='completed').length)throw Error('Invalid progress');
     if(!task.history.every(item=>item&&Number.isSafeInteger(item.version)&&Object.hasOwn(taskStates,item.state)&&text(item.event,100)&&(item.stepId===undefined||(uuid(item.stepId)&&task.steps.some(step=>step.id===item.stepId)))&&typeof item.at==='string'&&Number.isFinite(Date.parse(item.at))))throw Error('Invalid history');

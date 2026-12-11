@@ -31,6 +31,7 @@ const projectId = (path, info) => createHash('sha256').update(JSON.stringify([pa
 export function createTaskFileReader({ getProject, git = runProposalGit, locks = createWorkspaceLocks() }) {
   if (typeof getProject !== 'function') throw Error('Invalid task reader configuration');
   const prepared = new WeakSet();
+  const evidence = new WeakMap();
   async function withFile(project, path, checkpoint, expected, consume) {
     let root, pin, file, release;
     const deadline = Date.now() + taskReadLimits.timeoutMs;
@@ -101,6 +102,7 @@ export function createTaskFileReader({ getProject, git = runProposalGit, locks =
         || await realpath(current.path) !== current.path || projectId(current.path, await root.stat({ bigint: true })) !== project.id) throw failure('READ_CHANGED');
       if (!same(await trackedModes(current.path, [path], git, deadline), modes)) throw failure('READ_CHANGED');
       await check();
+      if (consume) evidence.set(result, { binding, hash: createHash('sha256').update(result.content).digest('hex') });
       return consume ? result : binding;
     } catch (error) {
       if (safeErrors.has(error) || [401, 403, 409].includes(error.status)) throw error;
@@ -111,6 +113,14 @@ export function createTaskFileReader({ getProject, git = runProposalGit, locks =
   }
   return Object.freeze({
     async prepare(project, path, checkpoint) { const binding = await withFile(project, path, checkpoint, null, false); prepared.add(binding); return binding; },
+    async verifySnapshot(project, result, checkpoint) {
+      const saved = evidence.get(result);
+      if (!saved || result.outcome !== 'complete') throw failure('READ_REJECTED');
+      const current = await withFile(project, saved.binding.path, checkpoint, saved.binding, true);
+      const hash = createHash('sha256').update(current.content).digest('hex');
+      if (current.outcome !== 'complete' || hash !== saved.hash || current.content !== result.content) throw failure('READ_CHANGED');
+      return Object.freeze({ hash, identity: createHash('sha256').update(JSON.stringify(saved.binding)).digest('hex') });
+    },
     read(project, path, binding, checkpoint) {
       if (!binding || !prepared.delete(binding)) return Promise.reject(failure('READ_REJECTED'));
       return withFile(project, path, checkpoint, binding, true);

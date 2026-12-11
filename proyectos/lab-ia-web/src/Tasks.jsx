@@ -7,6 +7,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   const api = useMemo(() => createLabApi(csrfToken, onSessionExpired), [csrfToken, onSessionExpired]);
   const [tasks,setTasks] = useState([]),[objective,setObjective] = useState('');
   const [steps,setSteps] = useState(['verify_context','measure_text','review_plan']);
+  const [proposalInputs,setProposalInputs] = useState({});
   const [parameters,setParameters] = useState([{}, {}, {}]);
   const [sample,setSample] = useState('Texto sintético para comprobar el paso.');
   const [error,setError] = useState(''),[loading,setLoading] = useState(true),[busy,setBusy] = useState(false),[approving,setApproving] = useState(false);
@@ -40,14 +41,14 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
     event.preventDefault();
     await mutate('/api/lab/api/tasks',explicitTaskPlan(objective,steps,sample,parameters));
   }
-  async function control(task,command) {
+  async function control(task,command,stepId) {
     // While an approval is checking metadata, pause/cancel first obtain its actual version.
     let version=task.version;
     if(approving&&['pause','cancel'].includes(command)) {
       try { const response=await api.privateGet(`/api/lab/api/tasks/${task.id}`);if(!response.ok)throw Error();version=(await response.json()).version; }
       catch{setError('No se pudo verificar el estado actual. No se envió el control.');return;}
     }
-    await mutate(`/api/lab/api/tasks/${task.id}/control`,{command,version});
+    await mutate(`/api/lab/api/tasks/${task.id}/control`,{command,version,...(stepId?{stepId}:{})});
   }
   async function approve(task) {
     if(approvalPending.current||pending.current||!task.approvalId)return;
@@ -61,7 +62,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
   }
   return <main className="tasks-panel" aria-labelledby="tasks-title">
     <h1 id="tasks-title">Tareas supervisadas</h1>
-    <p>Planes explícitos, sin planificación IA. Verificaciones y lectura autorizada de texto del proyecto. No escribe archivos ni ejecuta comandos.</p>
+    <p>Planes explícitos, sin planificación IA. Verificaciones, lectura autorizada y propuestas revisables de texto del proyecto. No escribe archivos ni ejecuta comandos.</p>
     <p className="tasks-notice">Estado volátil: reiniciar el backend pierde tareas y aprobaciones. Los contenidos leídos también viven en memoria. No hay recuperación automática ni trabajos remotos.</p>
     <form onSubmit={event=>void create(event)} className="task-card">
       <label htmlFor="task-objective">Objetivo</label>
@@ -80,10 +81,19 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
             aria-describedby={`task-path-help-${index}`} required />
           <p id={`task-path-help-${index}`} className="tasks-notice">Solo texto rastreado por Git. Sin ocultos, secretos ni symlinks. Archivo máximo 64 KiB; resultado máximo 8 KiB.</p>
         </>}
-        {action==='inspect_read_result'&&<>
+        {['inspect_read_result','prepare_proposal'].includes(action)&&<>
           <label htmlFor={`task-source-${index}`}>Número del paso de lectura anterior</label>
-          <input id={`task-source-${index}`} type="number" min={1} max={Math.max(1,index)} value={parameters[index]?.sourceStep??1}
-            disabled={busy||approving} onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,sourceStep:Number(e.target.value)}:value))} required />
+          {action==='prepare_proposal'?<select id={`task-source-${index}`} value={parameters[index]?.sourceStep??1} disabled={busy||approving}
+            onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,sourceStep:Number(e.target.value)}:value))}>
+            {steps.slice(0,index).map((value,i)=>value==='read_file'?<option key={i} value={i+1}>Paso {i+1}: {parameters[i]?.path??'README.md'}</option>:null)}
+          </select>:<input id={`task-source-${index}`} type="number" min={1} max={Math.max(1,index)} value={parameters[index]?.sourceStep??1}
+            disabled={busy||approving} onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,sourceStep:Number(e.target.value)}:value))} required />}
+        </>}
+        {action==='prepare_proposal'&&<>
+          <label htmlFor={`task-proposed-${index}`}>Contenido completo propuesto del paso {index+1}</label>
+          <textarea id={`task-proposed-${index}`} value={parameters[index]?.proposedContent??''} maxLength={8192}
+            disabled={busy||approving} onChange={e=>setParameters(old=>old.map((value,i)=>i===index?{...value,proposedContent:e.target.value}:value))}/>
+          <p className="tasks-notice">Solo una lectura previa completa de esta tarea. Máximo 8 KiB UTF-8. Vacío propone eliminar el contenido, nunca el archivo. No aplica cambios.</p>
         </>}
         <button type="button" disabled={steps.length===1||busy||approving} onClick={()=>{setSteps(old=>old.filter((_,i)=>i!==index));setParameters(old=>old.filter((_,i)=>i!==index));}} aria-label={`Quitar paso ${index+1}`}>Quitar</button>
       </li>)}</ol>
@@ -104,8 +114,30 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
         <strong>{step.label}</strong> · {step.state} · Intentos: {step.attempts}
         {step.action==='measure_text'&&<p>Entrada: {step.inputSummary.characters} caracteres; mínimo {step.inputSummary.minLength}.</p>}
         {step.action==='read_file'&&<p>Archivo: {step.inputSummary.path} · Permiso: leer una vez · Máximo devuelto: 8 KiB.</p>}
-        {step.action==='inspect_read_result'&&<p>Fuente: paso {step.inputSummary.sourceStep}, dentro de esta tarea.</p>}
-        {step.result&&step.action==='read_file'?<>
+        {['inspect_read_result','prepare_proposal'].includes(step.action)&&<p>Fuente: paso {step.inputSummary.sourceStep}, dentro de esta tarea.</p>}
+        {step.action==='prepare_proposal'&&step.state==='pending'&&task.state==='ready'
+          &&task.steps[step.inputSummary.sourceStep-1].result?.outcome==='complete'&&<div>
+          <label htmlFor={`proposal-input-${step.id}`}>Modificar propuesta tras leer el archivo</label>
+          <textarea id={`proposal-input-${step.id}`} maxLength={8192} disabled={busy||approving}
+            value={proposalInputs[step.id]??step.inputSummary.proposedContent}
+            onChange={e=>setProposalInputs(old=>({...old,[step.id]:e.target.value}))}/>
+          <button disabled={busy||approving||(proposalInputs[step.id]??step.inputSummary.proposedContent)===step.inputSummary.proposedContent}
+            onClick={()=>void mutate(`/api/lab/api/tasks/${task.id}/control`,{command:'set_proposal',version:task.version,stepId:step.id,proposedContent:proposalInputs[step.id]??step.inputSummary.proposedContent})}>Guardar propuesta explícita sin ejecutar</button>
+          <p className="tasks-notice">Guarda antes de solicitar aprobación. Cambiar la entrada actualiza la versión; no genera ni aplica el diff.</p>
+        </div>}
+        {step.action==='prepare_proposal'&&<details><summary>Contenido propuesto para autorización</summary><pre className="task-read-content" tabIndex={0}>{step.inputSummary.proposedContent||'(Contenido vacío)'}</pre></details>}
+        {step.result&&step.action==='prepare_proposal'?<section aria-label="Propuesta revisable">
+          <h3>Propuesta: {step.result.path}</h3>
+          <p role="status">{step.result.state==='rejected'?'Rechazada':'Lista para revisión'} · NO APLICABLE</p>
+          <p>Snapshot verificado al crear; no garantiza vigencia futura. +{step.result.added} / −{step.result.removed} líneas.</p>
+          <p>Lectura del paso {step.result.sourceStep} · Hash original: <code>{step.result.originalHash}</code></p>
+          <details><summary>Comparar original y propuesta</summary>
+            <h4>Original leído</h4><pre className="task-read-content" tabIndex={0} aria-label="Original leído">{step.result.originalContent}</pre>
+            <h4>Contenido propuesto</h4><pre className="task-read-content" tabIndex={0} aria-label="Contenido propuesto">{step.result.proposedContent}</pre>
+          </details>
+          <pre className="task-read-content" tabIndex={0} aria-label="Diff revisable">{step.result.patch||'Sin cambios: propuesta idéntica al original.'}</pre>
+          {step.result.state==='reviewable'&&<button disabled={busy||approving} onClick={()=>void control(task,'reject_proposal',step.id)}>Rechazar propuesta</button>}
+        </section>:step.result&&step.action==='read_file'?<>
           <p role="status">{step.result.outcome==='truncated'?'Resultado truncado':'Lectura completa'}: {step.result.returnedBytes} de {step.result.sourceBytes} bytes.</p>
           {step.result.outcome==='truncated'&&<p className="tasks-notice">Se muestra solo el prefijo autorizado. Los pasos posteriores no reciben el resto del archivo.</p>}
           <pre className="task-read-content" tabIndex={0} aria-label={`Contenido autorizado de ${step.result.path}`}>{step.result.content}</pre>
@@ -113,7 +145,7 @@ export default function Tasks({ csrfToken, onSessionExpired }) {
         {step.error&&<p>{step.error}</p>}
       </li>)}</ol>
       <div className="task-controls">
-        {task.state==='ready'&&<button disabled={busy||approving} onClick={()=>void control(task,'request_step')}>Solicitar aprobación del siguiente paso</button>}
+        {task.state==='ready'&&<button disabled={busy||approving||task.steps.some(step=>step.action==='prepare_proposal'&&proposalInputs[step.id]!==undefined&&proposalInputs[step.id]!==step.inputSummary.proposedContent)} onClick={()=>void control(task,'request_step')}>Solicitar aprobación del siguiente paso</button>}
         {task.state==='awaiting_approval'&&<button disabled={busy||approving} onClick={()=>void approve(task)}>Permitir siguiente paso una vez</button>}
         {['ready','awaiting_approval','running'].includes(task.state)&&<button disabled={busy} onClick={()=>void control(task,'pause')}>Pausar</button>}
         {task.state==='paused'&&<button disabled={busy||approving} onClick={()=>void control(task,'resume')}>Reanudar sin ejecutar</button>}

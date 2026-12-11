@@ -1,8 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
+import { createTaskProposalBuilder, taskProposalError } from './task-proposal.js';
+import { validProposedContent, taskProposalLimits } from '../shared/task-proposal-contract.js';
 import { validTaskFilePath, taskReadLimits, validTaskReadResult } from '../shared/task-file-contract.js';
 import { taskReadError } from './task-file-reader.js';
 
-const labels = { verify_context: 'Verificar contexto del proyecto', measure_text: 'Medir texto suministrado', review_plan: 'Resumir avance del plan', read_file: 'Leer archivo autorizado', inspect_read_result: 'Consultar resultado de lectura' };
+const labels = { verify_context: 'Verificar contexto del proyecto', measure_text: 'Medir texto suministrado', review_plan: 'Resumir avance del plan', read_file: 'Leer archivo autorizado', inspect_read_result: 'Consultar resultado de lectura', prepare_proposal: 'Preparar propuesta no aplicable' };
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max
@@ -22,21 +24,24 @@ export function validateTaskPlan(input) {
         || step.params.minLength < 0 || step.params.minLength > 2000) throw reject(400);
     } else if (step.action === 'read_file') {
       if (!exact(step.params, ['path']) || !validTaskFilePath(step.params.path)) throw reject(400);
-    } else if (step.action === 'inspect_read_result') {
-      if (!exact(step.params, ['sourceStep']) || !Number.isSafeInteger(step.params.sourceStep)
+    } else if (['inspect_read_result', 'prepare_proposal'].includes(step.action)) {
+      if (!exact(step.params, step.action === 'prepare_proposal' ? ['sourceStep', 'proposedContent'] : ['sourceStep'])
+        || (step.action === 'prepare_proposal' && !validProposedContent(step.params.proposedContent)) || !Number.isSafeInteger(step.params.sourceStep)
         || step.params.sourceStep < 1 || step.params.sourceStep > index
         || input.steps[step.params.sourceStep - 1]?.action !== 'read_file') throw reject(400);
     } else if (!exact(step.params, [])) throw reject(400);
     return { action: step.action, params: structuredClone(step.params) };
   });
+  if (steps.filter(step => step.action === 'prepare_proposal').length > taskProposalLimits.perTask) throw reject(400);
   return { objective: input.objective.trim(), steps };
 }
 
 // Volatile, bounded records. File I/O is delegated only to the closed, approved reader; no scheduler or commands.
-export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 32, approvalTtl = 300_000, fileReader = null }) {
+export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 32, approvalTtl = 300_000, fileReader = null, proposalDiff }) {
   if (typeof getActiveProject !== 'function' || !Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 64
     || !Number.isSafeInteger(approvalTtl) || approvalTtl < 1 || approvalTtl > 600_000) throw new Error('Configuración de tareas inválida.');
   const tasks = new Map(), approvals = new Map();
+  const prepareProposal = createTaskProposalBuilder({ reader: fileReader, diff: proposalDiff });
   const timestamp = () => new Date(now()).toISOString();
   function transition(task, state, event, step = null) {
     task.state = state; task.version++; task.updatedAt = timestamp();
@@ -60,7 +65,7 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
       steps: task.steps.map(({ id, action, params, state, result, error, errorCode, attempts }) => ({ id, action, label: labels[action], state, result, error, errorCode, attempts,
         inputSummary: action === 'measure_text' ? { characters: params.text.length, minLength: params.minLength }
           : action === 'read_file' ? { path: params.path, permission: 'read_once', maxFileBytes: taskReadLimits.fileBytes, maxResultBytes: taskReadLimits.resultBytes }
-            : action === 'inspect_read_result' ? { sourceStep: params.sourceStep } : {} })) });
+            : action === 'prepare_proposal' ? { sourceStep: params.sourceStep, proposedContent: params.proposedContent } : action === 'inspect_read_result' ? { sourceStep: params.sourceStep } : {} })) });
   }
   async function checkProject(project, authorize) {
     authorize();
@@ -85,10 +90,30 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
     get(id) { expire(); return view(find(id)); },
     async control(id, body, authorize = () => {}) {
       expire(); const task = find(id);
-      if (!exact(body, ['command', 'version']) || !Number.isSafeInteger(body.version)
-        || !['request_step', 'pause', 'resume', 'cancel', 'retry'].includes(body.command)) throw reject(400);
+      if (!exact(body, body?.command === 'set_proposal' ? ['command', 'version', 'stepId', 'proposedContent'] : body?.command === 'reject_proposal' ? ['command', 'version', 'stepId'] : ['command', 'version']) || !Number.isSafeInteger(body.version)
+        || !['request_step', 'pause', 'resume', 'cancel', 'retry', 'reject_proposal', 'set_proposal'].includes(body.command)) throw reject(400);
       authorize(); if (body.version !== task.version) throw reject();
       const command = body.command;
+      if (command === 'set_proposal') {
+        const step = task.steps.find(item => item.id === body.stepId);
+        const source = task.steps[(step?.params.sourceStep ?? 0) - 1];
+        if (task.busy || task.history.length >= 120 || task.state !== 'ready' || step?.state !== 'pending'
+          || step.action !== 'prepare_proposal' || source?.state !== 'completed'
+          || !validTaskReadResult(source.result) || source.result.outcome !== 'complete' || !validProposedContent(body.proposedContent)) throw reject();
+        task.busy = true;
+        try {
+          await checkProject(task.project, authorize);
+          if (task.version !== body.version || task.state !== 'ready') throw reject();
+          step.params.proposedContent = body.proposedContent;
+          transition(task, 'ready', 'proposal_input_updated', step); return view(task);
+        } finally { task.busy = false; }
+      }
+      if (command === 'reject_proposal') {
+        const step = task.steps.find(item => item.id === body.stepId);
+        if (task.busy || task.history.length >= 120 || step?.result?.kind !== 'task_proposal' || step.result.state !== 'reviewable') throw reject();
+        const state = task.state === 'awaiting_approval' ? 'ready' : task.state;
+        invalidate(task); step.result.state = 'rejected'; transition(task, state, 'proposal_rejected', step); return view(task);
+      }
       if (command === 'cancel' && !terminal(task.state) && task.state !== 'cancelling') {
         invalidate(task); transition(task, task.state === 'running' || task.state === 'pausing' ? 'cancelling' : 'cancelled', 'cancel_requested'); return view(task);
       }
@@ -149,8 +174,8 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
         const task = find(approval.taskId), step = task.steps.find(step => step.id === approval.stepId);
         return { actionId: approval.actionId, taskId: task.id, stepId: step.id, version: approval.version,
           action: step.action, agentId: 'folab-supervised', agentName: 'FOLAB supervisado', type: 'task_step',
-          projectName: task.project.name, reason: `Tarea ${task.id}, paso ${task.steps.indexOf(step) + 1}: ${labels[step.action]}.${step.action === 'read_file' ? ` Archivo: ${step.params.path}. Solo lectura.` : step.action === 'inspect_read_result' ? ` Resultado del paso ${step.params.sourceStep}.` : ''} Versión ${approval.version}.`,
-          resources: [labels[step.action], ...(step.action === 'measure_text' ? [`Texto suministrado: ${step.params.text.length} caracteres; mínimo ${step.params.minLength}.`] : []), ...(step.action === 'read_file' ? [`Archivo: ${step.params.path}; READ una vez; máximo ${taskReadLimits.fileBytes} bytes de archivo, ${taskReadLimits.resultBytes} bytes devueltos.`] : []), ...(step.action === 'inspect_read_result' ? [`Resultado previo del paso ${step.params.sourceStep} de esta misma tarea.`] : [])],
+          projectName: task.project.name, reason: `Tarea ${task.id}, paso ${task.steps.indexOf(step) + 1}: ${labels[step.action]}.${step.action === 'read_file' ? ` Archivo: ${step.params.path}. Solo lectura.` : ['inspect_read_result', 'prepare_proposal'].includes(step.action) ? ` Resultado del paso ${step.params.sourceStep}.` : ''} Versión ${approval.version}.`,
+          resources: [labels[step.action], ...(step.action === 'prepare_proposal' ? [`Archivo: ${task.steps[step.params.sourceStep - 1].params.path}; propuesta SHA-256: ${createHash('sha256').update(step.params.proposedContent).digest('hex')}; solo preparar, NO APLICABLE.`] : []), ...(step.action === 'measure_text' ? [`Texto suministrado: ${step.params.text.length} caracteres; mínimo ${step.params.minLength}.`] : []), ...(step.action === 'read_file' ? [`Archivo: ${step.params.path}; READ una vez; máximo ${taskReadLimits.fileBytes} bytes de archivo, ${taskReadLimits.resultBytes} bytes devueltos.`] : []), ...( ['inspect_read_result', 'prepare_proposal'].includes(step.action) ? [`Resultado previo del paso ${step.params.sourceStep} de esta misma tarea. Preparar un diff no autoriza aplicar cambios.`] : [])],
           state: approval.state, createdAt: approval.createdAt, expiresAt: new Date(approval.until).toISOString() };
       }) };
     },
@@ -181,6 +206,12 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
           if (!fileReader || !approval.binding) throw reject();
           result = await fileReader.read(task.project, step.params.path, approval.binding, guardStep);
           if (!validTaskReadResult(result) || result.path !== step.params.path) throw reject();
+        } else if (step.action === 'prepare_proposal') {
+          const source = task.steps[step.params.sourceStep - 1];
+          if (source.state !== 'completed') throw reject();
+          result = await prepareProposal({ taskId: task.id, stepId: step.id, project: task.project,
+            sourceStep: step.params.sourceStep, source: source.result, proposedContent: step.params.proposedContent,
+            version, createdAt: timestamp(), check });
         } else if (step.action === 'inspect_read_result') {
           const source = task.steps[step.params.sourceStep - 1];
           if (source.state !== 'completed' || !validTaskReadResult(source.result)) throw reject();
@@ -198,8 +229,8 @@ export function createTaskStore({ getActiveProject, now = Date.now, maxTasks = 3
           transition(task, task.state === 'pausing' ? 'paused' : 'cancelled', 'step_stopped_safely', step);
         } else {
           step.state = 'failed';
-          if (step.action === 'read_file') {
-            const info = taskReadError(error); step.error = info.message; step.errorCode = info.code; task.error = info.message;
+          if (['read_file', 'prepare_proposal'].includes(step.action)) {
+            const info = step.action === 'read_file' ? taskReadError(error) : taskProposalError(error); step.error = info.message; step.errorCode = info.code; task.error = info.message;
           } else { step.error = 'STEP_NOT_VERIFIED'; task.error = 'No se pudo verificar el paso, la sesión o el contexto.'; }
           transition(task, 'failed', 'step_failed', step);
         }
