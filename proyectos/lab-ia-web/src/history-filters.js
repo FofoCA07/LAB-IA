@@ -51,3 +51,26 @@ export function filterConversationHistory(history, filters = DEFAULT_HISTORY_FIL
     return true;
   });
 }
+
+// Unknown dates/titles always go last. Equal keys retain the incoming order.
+export function sortConversationHistory(history, order = 'newest') {
+  const mode = ['newest', 'oldest', 'title-asc', 'title-desc'].includes(order) ? order : 'newest';
+  const collator = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
+  return history.map((conversation, index) => ({ conversation, index })).sort((left, right) => {
+    const a = left.conversation;
+    const b = right.conversation;
+    let comparison;
+    if (mode.startsWith('title-')) {
+      const titleA = typeof a?.titulo === 'string' ? a.titulo.trim() : '';
+      const titleB = typeof b?.titulo === 'string' ? b.titulo.trim() : '';
+      if (!titleA !== !titleB) return titleA ? -1 : 1;
+      comparison = collator.compare(titleA, titleB) * (mode === 'title-desc' ? -1 : 1);
+    } else {
+      const timeA = parseHistoryTimestamp(a?.actualizada_en);
+      const timeB = parseHistoryTimestamp(b?.actualizada_en);
+      if ((timeA === null) !== (timeB === null)) return timeA === null ? 1 : -1;
+      comparison = (timeA === null ? 0 : timeA - timeB) * (mode === 'newest' ? -1 : 1);
+    }
+    return comparison || left.index - right.index;
+  }).map(({ conversation }) => conversation);
+}

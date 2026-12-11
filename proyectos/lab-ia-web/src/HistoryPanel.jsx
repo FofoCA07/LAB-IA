@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { DEFAULT_HISTORY_FILTERS, filterConversationHistory, getHistoryAgentIds,
-  parseHistoryTimestamp } from './history-filters.js';
+  parseHistoryTimestamp, sortConversationHistory } from './history-filters.js';
 
 export default function HistoryPanel({ history, loading, error, openError, openingId,
   busy, onOpen, formatAgent }) {
   const [filters, setFilters] = useState(DEFAULT_HISTORY_FILTERS);
+  const [order, setOrder] = useState('newest');
   const [referenceTime, setReferenceTime] = useState(() => Date.now());
 
   // Keep calendar filters correct across midnight and after a suspended tab.
@@ -33,9 +34,9 @@ export default function HistoryPanel({ history, loading, error, openError, openi
     };
   }, []);
 
-  const visibleHistory = filterConversationHistory(history, filters, referenceTime);
+  const visibleHistory = sortConversationHistory(filterConversationHistory(history, filters, referenceTime), order);
   const agentIds = getHistoryAgentIds(history);
-  const filtered = Boolean(filters.search || filters.agentId || filters.dateRange !== 'all');
+  const filtered = Boolean(filters.search || filters.agentId || filters.dateRange !== 'all' || order !== 'newest');
   const ready = !loading && !error;
 
   return (
@@ -66,8 +67,17 @@ export default function HistoryPanel({ history, loading, error, openError, openi
               <option value="30days">Últimos 30 días</option>
             </select>
           </label>
+          <label htmlFor="history-order">
+            Ordenar por
+            <select id="history-order" value={order} onChange={event => setOrder(event.target.value)}>
+              <option value="newest">Más recientes primero</option>
+              <option value="oldest">Más antiguas primero</option>
+              <option value="title-asc">Título A–Z</option>
+              <option value="title-desc">Título Z–A</option>
+            </select>
+          </label>
           <button className="agent-select history-clear" type="button" disabled={!filtered}
-            onClick={() => setFilters(DEFAULT_HISTORY_FILTERS)}>Limpiar filtros</button>
+            onClick={() => { setFilters(DEFAULT_HISTORY_FILTERS); setOrder('newest'); }}>Limpiar filtros</button>
         </div>
         <p className="history-filter-help" id="history-date-help">
           Días naturales, incluido hoy, según la hora local de tu navegador.

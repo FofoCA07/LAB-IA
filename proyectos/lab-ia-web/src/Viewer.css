@@ -596,3 +596,41 @@
 .chat-read-permission button {
   margin-top: 12px;
 }
+
+.draft-dialog {
+  width: min(480px, calc(100% - 32px));
+  max-height: calc(100svh - 32px);
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.draft-dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.draft-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+
+.draft-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.draft-dialog-actions button {
+  flex: 1 1 180px;
+  margin-top: 0;
+  min-height: 44px;
+}
+
+.draft-dialog .draft-discard {
+  border-color: var(--danger);
+}

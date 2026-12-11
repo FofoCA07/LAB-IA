@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import './Viewer.css';
 import { createLabApi } from './lab-api';
 import HistoryPanel from './HistoryPanel';
+import DraftDialog from './DraftDialog';
+import { createDraftNavigation, hasDraft } from './draft-navigation.js';
 
 function agentName(id) {
   return id.split('-').map((word) => word === 'sql' ? 'SQL' : word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
@@ -109,6 +111,24 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
   const [messages, setMessages] = useState([]);
   const [conversationId, setConversationId] = useState(null);
   const [draft, setDraft] = useState('');
+  const composerRef = useRef(null);
+  const [navigation] = useState(createDraftNavigation);
+  const navigationState = useSyncExternalStore(navigation.subscribe, navigation.getSnapshot, navigation.getSnapshot);
+  const [workspaceUncertain, setWorkspaceUncertain] = useState(false);
+  useEffect(() => () => navigation.invalidate(), [navigation]);
+  useEffect(() => {
+    if (!hasDraft(draft)) return;
+    const warn = event => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [draft]);
+
+  function requestNavigation(action) {
+    return navigation.request(action, { draft,
+      busy: requestInProgress.current || Boolean(openingRequest.current) || activationPending.current });
+  }
+  const cancelNavigation = useCallback(() => navigation.cancel(), [navigation]);
+
   const [pendingRead, setPendingRead] = useState(null);
   const [readStatusLoading, setReadStatusLoading] = useState(false);
   const [readStatusError, setReadStatusError] = useState('');
@@ -277,7 +297,12 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
   useEffect(() => {
     if (activeSection !== 'Proyectos') return;
     const controller = new AbortController();
-    void loadActiveWorkspace(controller.signal).catch(() => {});
+    async function refresh() {
+      // Defer state updates out of the effect; aborted mounts issue no request.
+      await Promise.resolve();
+      if (!controller.signal.aborted) await loadActiveWorkspace(controller.signal);
+    }
+    void refresh().catch(() => {});
     return () => controller.abort();
   }, [activeSection, loadActiveWorkspace]);
 
@@ -319,13 +344,14 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     }
   }
 
-  async function activateSelectedWorkspace() {
+  async function activateSelectedWorkspace(isCurrent) {
     if (applyPending.current || activationPending.current || workspacesLoading || workspacesError
       || !workspaces.some((workspace) => workspace.path === selectedWorkspace && workspace.exists)) return;
     const path = selectedWorkspace;
     activationPending.current = true;
     setWorkspaceActivating(true);
     setActivationError('');
+    setWorkspaceUncertain(true);
     let infrastructureConfirmed = false;
     try {
       const response = await api.privatePost('/api/lab/api/workspaces/activate', { path });
@@ -342,6 +368,9 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
       if (!confirmed.active || !confirmed.running || confirmed.workspace !== path) {
         throw new Error('La activación no pudo verificarse: el workspace montado no coincide con el solicitado.');
       }
+      if (!isCurrent()) return;
+      setWorkspaceUncertain(false);
+      resetChat();
     } catch (failure) {
       // A failed or disconnected request may have partially changed OpenCode.
       if (!infrastructureConfirmed) {
@@ -529,7 +558,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     }
   }
 
-  async function openConversation(id) {
+  async function openConversation(id, isCurrent) {
     if (requestInProgress.current || openingRequest.current) return;
     const controller = new AbortController();
     openingRequest.current = controller;
@@ -558,7 +587,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
       if (agent?.id !== agentId || typeof agent.content !== 'string' || !agent.content.trim()) {
         throw new Error('Las instrucciones del agente no son válidas. No se abrió la conversación.');
       }
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !isCurrent()) return;
       readStatusRequest.current?.abort();
       readStatusRequest.current = null;
       setReadStatusLoading(false);
@@ -650,7 +679,9 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
   }
 
   async function sendMessage() {
-    const content = draft.trim();
+    const submittedDraft = draft;
+    const content = submittedDraft.trim();
+    if (navigation.getSnapshot().phase !== 'idle' || activationPending.current || workspaceUncertain) return;
     if (!content || (pendingRead && ['awaiting_permission', 'continuing'].includes(pendingRead.state)) || requestInProgress.current || openingRequest.current || !agentReady) return;
 
     const nextMessages = [...messages, { role: 'user', content }];
@@ -679,7 +710,8 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
       }, 'No se pudo guardar tu mensaje. No se ha enviado a Ollama.');
       userSaved = true;
       setMessages(nextMessages);
-      setDraft('');
+      // A saved message must not erase newer text typed while awaiting storage.
+      setDraft(current => current === submittedDraft ? '' : current);
 
       const response = await api.privatePost(`/api/lab/api/conversations/${activeConversationId}/respond`, {});
       if (!response.ok) throw new Error('No se pudo generar o guardar la respuesta.');
@@ -718,9 +750,16 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
     }
   }
 
+  const draftDialog = <DraftDialog open={navigationState.phase === 'confirming'}
+    onCancel={cancelNavigation} composerRef={composerRef}
+    onConfirm={() => navigation.confirm({ busy: requestInProgress.current
+      || Boolean(openingRequest.current) || activationPending.current })} />;
+
   if (activeSection !== 'Chat') {
     return (
       <main className="viewer" aria-labelledby="viewer-title">
+        {draftDialog}
+        {navigationState.failed && <p className="chat-error" role="alert">No se pudo completar la navegación. Tu contexto se conserva.</p>}
         <header className="viewer-header">
           <div>
             <p className="viewer-eyebrow">Laboratorio</p>
@@ -746,7 +785,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
                       type="button"
                       aria-pressed={agent.id === activeAgentId}
                       disabled={isLoading || openingId !== null}
-                      onClick={() => selectAgent(agent.id)}
+                      onClick={() => { if (agent.id !== activeAgentId) requestNavigation(() => selectAgent(agent.id)); }}
                     >
                       {agent.id === activeAgentId ? 'Seleccionado' : 'Seleccionar'}
                     </button>
@@ -768,7 +807,8 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
               {activationError && <p className="chat-error" role="alert">{activationError}</p>}
               {!workspacesLoading && !workspacesError && workspaces.some((workspace) => workspace.path === selectedWorkspace && workspace.exists) && (
                 <button className="agent-select workspace-activate" type="button"
-                  disabled={workspaceActivating || applyState === 'applying'} onClick={() => void activateSelectedWorkspace()}>
+                  disabled={workspaceActivating || isLoading || openingId !== null || applyState === 'applying'}
+                  onClick={() => requestNavigation(activateSelectedWorkspace)}>
                   Activar workspace
                 </button>
               )}
@@ -803,7 +843,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
           {activeSection === 'Historial' && (
             <HistoryPanel history={history} loading={historyLoading} error={historyError}
               openError={openError} openingId={openingId} busy={isLoading}
-              onOpen={openConversation} formatAgent={agentName} />
+              onOpen={id => requestNavigation(isCurrent => openConversation(id, isCurrent))} formatAgent={agentName} />
           )}
           {activeSection === 'Configuración' && (
             <>
@@ -924,6 +964,9 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
 
   return (
     <main className="viewer" aria-labelledby="viewer-title">
+      {draftDialog}
+      {navigationState.failed && <p className="chat-error" role="alert">No se pudo completar la navegación. Tu contexto se conserva.</p>}
+      {workspaceUncertain && <p className="chat-error" role="alert">Confirma la activación del workspace en Proyectos antes de enviar mensajes.</p>}
       <header className="viewer-header">
         <div>
           <p className="viewer-eyebrow">Agente especializado</p>
@@ -933,7 +976,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
           <button className="agent-select new-chat" type="button"
             disabled={isLoading || openingId !== null
               || (conversationId === null && messages.length === 0 && !draft && !error)}
-            onClick={newChat}>Nuevo chat</button>
+            onClick={() => requestNavigation(newChat)}>Nuevo chat</button>
           <div className="workspace-label">
             <span>Workspace</span>
             <code>/workspace</code>
@@ -992,6 +1035,8 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
         <div className="composer">
           <label className="composer-label" htmlFor="chat-message">Tu mensaje</label>
           <textarea
+            ref={composerRef}
+            disabled={navigationState.phase === 'running' || workspaceActivating}
             id="chat-message"
             placeholder="Describe tu idea o escribe una pregunta…"
             rows={3}
@@ -1001,7 +1046,7 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
           />
           <div className="composer-footer">
             <span>{activeAgentName} · Qwen3:8b</span>
-            <button type="button" disabled={isLoading || (pendingRead && ['awaiting_permission', 'continuing'].includes(pendingRead.state)) || openingId !== null || !draft.trim() || !agentReady} onClick={sendMessage}>Enviar</button>
+            <button type="button" disabled={navigationState.phase !== 'idle' || workspaceActivating || workspaceUncertain || isLoading || (pendingRead && ['awaiting_permission', 'continuing'].includes(pendingRead.state)) || openingId !== null || !draft.trim() || !agentReady} onClick={sendMessage}>Enviar</button>
           </div>
         </div>
         <p className="composer-note">Enter para enviar · Shift+Enter para una nueva línea. Los mensajes se guardan localmente y pueden recuperarse desde Historial.</p>
