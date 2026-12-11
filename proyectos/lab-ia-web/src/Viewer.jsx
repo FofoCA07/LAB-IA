@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './Viewer.css';
 import { createLabApi } from './lab-api';
+import HistoryPanel from './HistoryPanel';
 
 function agentName(id) {
   return id.split('-').map((word) => word === 'sql' ? 'SQL' : word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
@@ -800,29 +801,9 @@ function Viewer({ activeSection, onSelectSection, csrfToken, onSessionExpired })
             </>
           )}
           {activeSection === 'Historial' && (
-            <>
-              {historyLoading && <p role="status">Cargando historial...</p>}
-              {historyError && <p className="chat-error" role="alert">{historyError}</p>}
-              {openError && <p className="chat-error" role="alert">{openError}</p>}
-              {openingId !== null && <p role="status">Abriendo conversación y cargando su agente...</p>}
-              {!historyLoading && !historyError && history.length === 0 && <p>No hay conversaciones guardadas.</p>}
-              {!historyLoading && !historyError && (
-                <ul className="history-list">
-                  {history.map((conversation) => (
-                    <li className="section-card" key={conversation.id}>
-                      <h2>{conversation.titulo}</h2>
-                      <p>{agentName(conversation.agente_id)} · <time dateTime={conversation.actualizada_en}>
-                        {new Date(conversation.actualizada_en).toLocaleString()}
-                      </time></p>
-                      <button className="agent-select" type="button"
-                        disabled={isLoading || openingId !== null}
-                        aria-label={`Abrir ${conversation.titulo}`}
-                        onClick={() => void openConversation(conversation.id)}>Abrir conversación</button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </>
+            <HistoryPanel history={history} loading={historyLoading} error={historyError}
+              openError={openError} openingId={openingId} busy={isLoading}
+              onOpen={openConversation} formatAgent={agentName} />
           )}
           {activeSection === 'Configuración' && (
             <>

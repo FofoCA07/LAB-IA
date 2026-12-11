@@ -204,6 +204,87 @@
   overflow-wrap: anywhere;
 }
 
+.history-filters {
+  min-width: 0;
+  margin: 0 0 24px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+}
+
+.history-filters legend {
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.history-filter-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 16px;
+}
+
+.history-filter-controls label {
+  display: grid;
+  flex: 1 1 160px;
+  min-width: 0;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.history-filter-controls .history-filter-search {
+  flex-basis: 240px;
+}
+
+.history-filter-controls input,
+.history-filter-controls select {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-main);
+  color: var(--text);
+  font: inherit;
+}
+
+.history-filters .history-clear {
+  min-height: 40px;
+  margin-top: 0;
+}
+
+.history-filter-controls input:focus-visible,
+.history-filter-controls select:focus-visible {
+  outline: 2px solid var(--qwen-primary);
+  outline-offset: 3px;
+}
+
+.history-filter-help,
+.history-result-count {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.history-filter-help {
+  margin: 12px 0 0;
+}
+
+@media (max-width: 680px) {
+  .history-filter-controls label,
+  .history-filter-controls .history-filter-search {
+    flex-basis: 100%;
+  }
+
+  .history-filters .history-clear {
+    width: 100%;
+  }
+}
+
 .section-card {
   padding: 24px;
   border: 1px solid var(--border);
